@@ -1,0 +1,105 @@
+name: Build & Release Windows EXE & Installer
+
+on:
+  release:
+    types: [published]
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-release:
+    name: Compile Windows Executable & Setup Installer
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust stable (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Rust test suite before packaging
+        run: cargo test --verbose
+
+      - name: Build optimized standalone Windows .exe
+        run: cargo build --release --locked
+
+      - name: Stage binary into dist/ and verify CLI metadata
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item -Force "target\release\HL-DirectExtract-Archive-Tool.exe" "dist\HL-DirectExtract-Archive-Tool.exe"
+          .\dist\HL-DirectExtract-Archive-Tool.exe --version | Out-Host
+          if ($LASTEXITCODE -ne 0) { throw "CLI verification failed with exit code $LASTEXITCODE" }
+
+      - name: Ensure Inno Setup 6 and build Setup Installer
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) {
+              $iscc = $cmd.Source
+            } else {
+              choco install innosetup -y --no-progress
+              $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            }
+          }
+          $ver = "1.0.0"
+          if ($env:GITHUB_REF_NAME -match '^v?(\d+\.\d+\.\d+)') {
+            $ver = $Matches[1]
+          }
+          & $iscc "/DMyAppVersion=$ver" "installer\HL-DirectExtract.iss"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Inno Setup compilation failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Verify compiled artifacts and generate SHA-256 checksums
+        shell: pwsh
+        run: |
+          $targets = @(
+            "dist\HL-DirectExtract-Archive-Tool.exe",
+            "dist\HL-DirectExtract-Archive-Tool-Setup.exe"
+          )
+          foreach ($path in $targets) {
+            if (-not (Test-Path $path)) {
+              throw "Expected release binary not found at $path"
+            }
+            $item = Get-Item $path
+            Write-Host "Built: $($item.FullName) ($($item.Length) bytes)"
+            $hash = (Get-FileHash -Path $path -Algorithm SHA256).Hash.ToLower()
+            $name = Split-Path $path -Leaf
+            "$hash *$name" | Out-File -FilePath "$path.sha256" -Encoding ascii
+            Get-Content "$path.sha256"
+          }
+
+      - name: Upload workflow build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: HL-DirectExtract-Archive-Tool-windows-x64
+          path: |
+            dist/HL-DirectExtract-Archive-Tool.exe
+            dist/HL-DirectExtract-Archive-Tool.exe.sha256
+            dist/HL-DirectExtract-Archive-Tool-Setup.exe
+            dist/HL-DirectExtract-Archive-Tool-Setup.exe.sha256
+
+      - name: Publish binaries to GitHub Release
+        if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/HL-DirectExtract-Archive-Tool.exe
+            dist/HL-DirectExtract-Archive-Tool.exe.sha256
+            dist/HL-DirectExtract-Archive-Tool-Setup.exe
+            dist/HL-DirectExtract-Archive-Tool-Setup.exe.sha256
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

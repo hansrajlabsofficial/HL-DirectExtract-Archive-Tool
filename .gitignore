@@ -1,0 +1,17 @@
+# Rust build & release artifacts
+target/
+build/
+dist/
+
+# IDE & OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+
+# Local runtime state / temp downloads
+*.part.rar
+*.rarpart
+*.tmp
+*.bak
+ResumeState/
