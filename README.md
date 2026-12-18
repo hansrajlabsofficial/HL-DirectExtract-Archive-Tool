@@ -1,6 +1,12 @@
-# HL DirectExtract Archive Tool
+<p align="center">
+  <img src="assets/icon.png" alt="HL DirectExtract Archive Tool Icon" width="128" />
+</p>
 
-An open-source native Windows desktop application built in **Rust** to **stream and extract large remote archives on the fly**, eliminating the 2× disk space overhead of traditional download-then-extract workflows while minimizing CPU footprint during background gameplay.
+<h1 align="center">HL DirectExtract Archive Tool</h1>
+
+<p align="center">
+  An open-source native Windows desktop application built in <strong>Rust</strong> to <strong>stream and extract large remote archives on the fly</strong>, eliminating the 2× disk space overhead of traditional download-then-extract workflows while minimizing CPU footprint during background gameplay.
+</p>
 
 ---
 
