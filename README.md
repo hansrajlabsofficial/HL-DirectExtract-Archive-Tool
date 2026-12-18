@@ -4,6 +4,20 @@ An open-source native Windows desktop application built in **Rust** to **stream 
 
 ---
 
+## Screenshots
+
+### Dashboard & Live Telemetry
+![HL DirectExtract Dashboard](docs/screenshots/dashboard.jpg)
+
+### Bug Report System
+![Submit a Bug Report](docs/screenshots/bug-report.png)
+
+| About & Auto-Updater | Settings & Configuration |
+| :---: | :---: |
+| ![About HL DirectExtract](docs/screenshots/about.png) | ![Settings](docs/screenshots/settings.png) |
+
+---
+
 ## Key Features
 
 - **Async Pipelined Rust I/O Engine:** Uses a compact Tokio I/O runtime, TCP keep-alive/nodelay connection pooling, preallocated 256 KiB reusable chunk buffer pool, bounded backpressure (2 MiB max in-flight queue), and 512 KiB sequential disk buffering (`BufWriter`) for full line-speed throughput.
