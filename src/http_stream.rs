@@ -190,9 +190,10 @@ pub fn build_http_client_for_ip(
     pool_size: usize,
 ) -> Result<Client, String> {
     let mut builder = Client::builder()
+        .http1_only()
         .tcp_nodelay(true)
         .tcp_keepalive(Some(Duration::from_secs(20)))
-        .pool_max_idle_per_host(pool_size.max(4))
+        .pool_max_idle_per_host(pool_size.max(16))
         .connect_timeout(Duration::from_secs_f64(connect_timeout_secs.max(1.0)))
         .read_timeout(Duration::from_secs_f64(read_timeout_secs.max(1.0)));
 

@@ -83,6 +83,7 @@ struct ActiveState {
     done: u64,
     total: u64,
     rate: f64,
+    peak_rate: f64,
     eta: String,
     completed_files: u64,
     unpacked_bytes: u64,
@@ -917,14 +918,6 @@ impl AppBridge {
                 next
             };
 
-            let preselected_adapters = {
-                let g = self.inner.lock().unwrap();
-                if g.adapters.is_empty() {
-                    None
-                } else {
-                    Some(g.adapters.clone())
-                }
-            };
             let cfg = ExtractionConfig {
                 url: job.url.clone(),
                 out_dir: job.out_dir.clone(),
@@ -936,7 +929,8 @@ impl AppBridge {
                 dual_network_enabled: job.dual_network_enabled,
                 threads_per_adapter: job.threads_per_adapter,
                 adapter_urls: job.adapter_urls.clone(),
-                preselected_adapters,
+                // Always probe all currently active device networks live at transfer start
+                preselected_adapters: None,
                 ..Default::default()
             };
 
@@ -985,6 +979,7 @@ impl AppBridge {
                                     .map(|s| s.title_label().to_string())
                                     .unwrap_or_else(|| "Running".into())
                             };
+                            let prev_peak = g.active.as_ref().map(|a| a.peak_rate).unwrap_or(0.0);
                             g.active = Some(ActiveState {
                                 stage,
                                 name: if upd.archive_name.is_empty() {
@@ -999,6 +994,7 @@ impl AppBridge {
                                 done: upd.overall_bytes_done,
                                 total: upd.overall_bytes_total.unwrap_or(0),
                                 rate: if paused { 0.0 } else { upd.speed_bps },
+                                peak_rate: prev_peak.max(upd.peak_speed_bps),
                                 eta: if paused {
                                     "--:--".into()
                                 } else {

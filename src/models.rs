@@ -1,6 +1,6 @@
 //! Typed data models, settings, state, network adapter info, and telemetry DTOs.
 
-use crate::constants::{SAFETY_BUFFER_BYTES, THREADS_PER_ADAPTER};
+use crate::constants::{BLOCK_SIZE, SAFETY_BUFFER_BYTES, THREADS_PER_ADAPTER};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -146,6 +146,7 @@ pub struct ProgressUpdate {
     pub overall_bytes_done: u64,
     pub overall_bytes_total: Option<u64>,
     pub speed_bps: f64,
+    pub peak_speed_bps: f64,
     pub eta_seconds: Option<f64>,
     pub completed_files: u64,
     pub total_unpacked_bytes: u64,
@@ -195,6 +196,12 @@ pub struct PendingEntry {
     pub raw_hdr_hex: Option<String>,
     #[serde(default)]
     pub parallel_mode: bool,
+    #[serde(default = "default_piece_size")]
+    pub piece_size: u64,
+}
+
+fn default_piece_size() -> u64 {
+    BLOCK_SIZE
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

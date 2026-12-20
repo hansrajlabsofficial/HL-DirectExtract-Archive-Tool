@@ -541,7 +541,11 @@ dialog p { line-height: 1.65; white-space: pre-line; color: var(--text-muted); m
       </svg>
 
       <div class="metrics-grid">
-        <div><small>Speed</small><div class="metric" id="speed">0 B/s</div></div>
+        <div>
+          <small>Real Speed</small>
+          <div class="metric" id="speed">0.00 B/s</div>
+          <small id="peakRateBadge" style="display:block;font-size:10.5px;margin-top:2px"></small>
+        </div>
         <div><small>ETA</small><div class="metric" id="eta">--:--</div></div>
         <div><small>Extracted</small><div class="metric" id="filesCount">0</div></div>
         <div><small>Peak Temp</small><div class="metric" id="peakTemp">0 B</div></div>
@@ -697,8 +701,8 @@ dialog p { line-height: 1.65; white-space: pre-line; color: var(--text-muted); m
     <div class="field"><input type="number" min="0" max="100000" step="0.1" id="capInput" required></div>
     <label for="proxyInput">HTTP / HTTPS Proxy (Optional)</label>
     <div class="field"><input type="url" pattern="https?://.+" id="proxyInput" placeholder="http://127.0.0.1:8080"></div>
-    <label for="threadsInput">Parallel Streams Per Network Adapter (1–16 · Default 6)</label>
-    <div class="field"><input type="number" min="1" max="16" step="1" id="threadsInput" value="6"></div>
+    <label for="threadsInput">Parallel Streams Per Network Adapter (1–16 · Default 8)</label>
+    <div class="field"><input type="number" min="1" max="16" step="1" id="threadsInput" value="8"></div>
     <label><input type="checkbox" id="prefsDualNetChk"> Enable dual/multi-network IPv4 binding &amp; failover</label>
     <label><input type="checkbox" id="nightChk"> Dark mode</label>
     <label><input type="checkbox" id="audioChk"> Play completion and error sound alerts</label>
@@ -831,8 +835,7 @@ let lastHistoryKey = null;
 let lastCompletedModalId = null;
 let pdTelemetryCache = {};
 let pdSelectedRating = 5;
-const points = Array(37).fill(72);
-let peakRate = 1;
+const rateHistory = Array(37).fill(0);
 let currentTab = 'history';
 
 const $ = (id) => document.getElementById(id);
@@ -879,7 +882,7 @@ function syncFormFromCfg() {
   $('extInput').value = cfg.custom_extractor_path || '';
   $('capInput').value = cfg.bandwidth_limit_mbps ?? 0;
   $('proxyInput').value = cfg.proxy_url || '';
-  $('threadsInput').value = cfg.threads_per_adapter ?? 6;
+  $('threadsInput').value = cfg.threads_per_adapter ?? 8;
   const dual = cfg.dual_network_enabled !== false;
   $('dualNetChk').checked = dual;
   $('prefsDualNetChk').checked = dual;
@@ -1117,15 +1120,16 @@ async function poll() {
     $('fileBar').style.width = `${a.file_pct || 0}%`;
     $('filePct').textContent = a.file ? `${(a.file_pct || 0).toFixed(1)}%` : '';
 
-    const rate = snap.paused ? 0 : (a.rate || 0);
-    peakRate = Math.max(peakRate, rate, 1);
-    points.shift();
-    points.push(72 - (60 * rate) / peakRate);
-    const d = 'M' + points.map((v, i) => `${i * 10} ${v.toFixed(1)}`).join(' L');
+    const rate = (on && !snap.paused) ? (a.rate || 0) : 0;
+    rateHistory.shift();
+    rateHistory.push(rate);
+    const chartMax = Math.max(...rateHistory, 1);
+    const d = 'M' + rateHistory.map((r, i) => `${i * 10} ${(72 - (60 * r) / chartMax).toFixed(1)}`).join(' L');
     $('line').setAttribute('d', d);
     $('area').setAttribute('d', d + ' V74 H0Z');
 
     $('speed').textContent = `${fmtBytes(rate)}/s`;
+    $('peakRateBadge').textContent = (a.peak_rate && a.peak_rate > 0) ? `Peak: ${fmtBytes(a.peak_rate)}/s` : '';
     $('eta').textContent = snap.paused ? '--:--' : (a.eta || '--:--');
     $('filesCount').textContent = `${a.completed_files || 0}`;
     $('peakTemp').textContent = fmtBytes(a.peak_temp || 0);

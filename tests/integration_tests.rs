@@ -42,7 +42,7 @@ use hl_directextract::updater::{
     check_latest_release, download_release_asset, is_newer_version, parse_semver,
     select_release_asset,
 };
-use hl_directextract::utils::{blake_hex, fmt_bytes, fmt_duration, safe_target_path};
+use hl_directextract::utils::{blake_hex, fmt_bytes, fmt_duration, safe_target_path, RollingSpeedTracker};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -750,6 +750,16 @@ Ethernet adapter Disconnected USB:
     let h1 = blake_hex(b"HL-DirectExtract-8MiB-Piece");
     assert_eq!(h1.len(), 32);
     assert_eq!(h1, blake_hex(b"HL-DirectExtract-8MiB-Piece"));
+
+    // Verify RollingSpeedTracker never fakes an initial multi-hundred MB/s burst spike
+    let mut tracker = RollingSpeedTracker::new(3.0);
+    assert_eq!(tracker.current_bps(), 0.0);
+    tracker.add(2 * 1024 * 1024); // instant 2 MiB buffer drain
+    let bps = tracker.current_bps();
+    assert!(bps <= (2.1 * 1024.0 * 1024.0), "Instant burst must clamp denominator >= 1.0s, got {bps}");
+    assert_eq!(tracker.peak_bps(), 0.0, "Peak speed must wait for sustained >= 1.5s flow");
+    tracker.reset_window();
+    assert_eq!(tracker.current_bps(), 0.0);
 }
 
 #[test]
@@ -850,6 +860,7 @@ fn test_parallel_8mib_rar5_dual_adapter_download_and_piece_verification() {
         raw_hdr_hex: None,
         prefix_hash: None,
         parallel_mode: true,
+        piece_size: BLOCK_SIZE,
         piece_hashes: vec![
             Some(blake_hex(&payload[0..BLOCK_SIZE as usize])),
             Some(blake_hex(&payload[BLOCK_SIZE as usize..(2 * BLOCK_SIZE as usize)])),

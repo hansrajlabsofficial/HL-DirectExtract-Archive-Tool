@@ -4,11 +4,12 @@ use crate::constants::{INVALID_PATH_CHARS, SAFETY_BUFFER_BYTES};
 use crate::models::ExtractorInfo;
 use blake2::digest::consts::U16;
 use blake2::{Blake2b, Digest};
+use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Format a byte count into a human-readable string.
 pub fn fmt_bytes(num: Option<u64>) -> String {
@@ -373,4 +374,95 @@ pub fn calc_file_crc_prefix(path: &Path, num_bytes: u64) -> Result<u32, String> 
         left -= n as u64;
     }
     Ok(hasher.finalize())
+}
+
+/// Real-time 3-second sliding-window wire speed tracker.
+/// Clamps the minimum denominator to 1.0s so OS socket/prefetch buffer bursts
+/// never display fake triple-digit spikes, decays smoothly to 0 B/s when stalled,
+/// and records genuine sustained peak speed after >= 1.5s of transfer.
+#[derive(Debug, Clone)]
+pub struct RollingSpeedTracker {
+    window_secs: f64,
+    samples: VecDeque<(Instant, u64)>,
+    sum_bytes: u64,
+    origin: Option<Instant>,
+    last_sample: Option<Instant>,
+    peak_bps: f64,
+}
+
+impl Default for RollingSpeedTracker {
+    fn default() -> Self {
+        Self::new(3.0)
+    }
+}
+
+impl RollingSpeedTracker {
+    pub fn new(window_secs: f64) -> Self {
+        Self {
+            window_secs: window_secs.max(1.0),
+            samples: VecDeque::with_capacity(256),
+            sum_bytes: 0,
+            origin: None,
+            last_sample: None,
+            peak_bps: 0.0,
+        }
+    }
+
+    pub fn add(&mut self, nbytes: u64) {
+        if nbytes == 0 {
+            return;
+        }
+        let now = Instant::now();
+        if self.origin.is_none() {
+            self.origin = Some(now);
+        }
+        self.last_sample = Some(now);
+        self.samples.push_back((now, nbytes));
+        self.sum_bytes = self.sum_bytes.saturating_add(nbytes);
+        self.prune(now);
+    }
+
+    fn prune(&mut self, now: Instant) {
+        let cutoff = now - Duration::from_secs_f64(self.window_secs);
+        while let Some(&(ts, old)) = self.samples.front() {
+            if ts < cutoff {
+                self.samples.pop_front();
+                self.sum_bytes = self.sum_bytes.saturating_sub(old);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn current_bps(&mut self) -> f64 {
+        let now = Instant::now();
+        self.prune(now);
+        let (Some(origin), Some(last)) = (self.origin, self.last_sample) else {
+            return 0.0;
+        };
+        if self.samples.is_empty() || now.duration_since(last).as_secs_f64() > 1.8 {
+            return 0.0;
+        }
+        let span = now
+            .duration_since(origin)
+            .as_secs_f64()
+            .min(self.window_secs)
+            .max(1.0);
+        let bps = self.sum_bytes as f64 / span;
+        if now.duration_since(origin).as_secs_f64() >= 1.5 && bps > self.peak_bps {
+            self.peak_bps = bps;
+        }
+        bps
+    }
+
+    pub fn peak_bps(&self) -> f64 {
+        self.peak_bps
+    }
+
+    pub fn reset_window(&mut self) {
+        self.samples.clear();
+        self.sum_bytes = 0;
+        self.origin = None;
+        self.last_sample = None;
+    }
 }

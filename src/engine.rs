@@ -36,7 +36,7 @@ use crate::state_store::{
 };
 use crate::utils::{
     blake_hex, calc_file_crc_prefix, check_compressed_space_with_buffer, check_store_space,
-    find_extractor, fmt_bytes, is_same_volume, safe_remove, safe_target_path,
+    find_extractor, fmt_bytes, is_same_volume, safe_remove, safe_target_path, RollingSpeedTracker,
 };
 use chrono::Local;
 use crc32fast::Hasher;
@@ -166,10 +166,8 @@ impl DirectExtractEngine {
             );
         }
 
-        let mut bound = Vec::new();
-        let mut ref_meta: Option<crate::http_stream::ProbeMetadata> = None;
-
-        for ad in candidates {
+        let mut probe_set = tokio::task::JoinSet::new();
+        for (idx, ad) in candidates.into_iter().enumerate() {
             let ad_url = ad
                 .local_ip
                 .as_ref()
@@ -186,8 +184,24 @@ impl DirectExtractEngine {
                 config.read_timeout_secs,
                 pool_size,
             )?;
+            let hdrs = config.headers.clone();
+            probe_set.spawn(async move {
+                let res = probe_remote_archive(&client, &ad_url, &hdrs).await;
+                (idx, ad, ad_url, client, res)
+            });
+        }
 
-            match probe_remote_archive(&client, &ad_url, &config.headers).await {
+        let mut results = Vec::new();
+        while let Some(Ok(item)) = probe_set.join_next().await {
+            results.push(item);
+        }
+        results.sort_by_key(|item| item.0);
+
+        let mut bound = Vec::new();
+        let mut ref_meta: Option<crate::http_stream::ProbeMetadata> = None;
+
+        for (_idx, ad, ad_url, client, res) in results {
+            match res {
                 Ok(meta) => {
                     if let Some(ref existing_meta) = ref_meta {
                         if let (Some(exp), Some(got)) = (existing_meta.total_size, meta.total_size)
@@ -484,6 +498,7 @@ impl DirectExtractEngine {
         data_offset: u64,
         total_size: Option<u64>,
         speed: f64,
+        peak_speed: f64,
         pieces_done: u64,
         pieces_total: u64,
         adapter_speeds: Vec<AdapterSpeedSample>,
@@ -511,6 +526,7 @@ impl DirectExtractEngine {
             overall_bytes_done: overall_done,
             overall_bytes_total: total_size,
             speed_bps: speed,
+            peak_speed_bps: peak_speed,
             eta_seconds: eta,
             completed_files: state.completed_count,
             total_unpacked_bytes: state.total_unpacked_bytes,
@@ -577,7 +593,8 @@ impl DirectExtractEngine {
             return Ok(None);
         }
         let data_size = pending.data_size;
-        let num_pieces = data_size.div_ceil(BLOCK_SIZE) as usize;
+        let piece_size = pending.piece_size.max(64 * 1024);
+        let num_pieces = data_size.div_ceil(piece_size) as usize;
         let mut piece_hashes = pending.piece_hashes.clone();
         if piece_hashes.len() != num_pieces {
             return Ok(None);
@@ -645,10 +662,10 @@ impl DirectExtractEngine {
 
         if !saved_indices.is_empty() {
             let mut f = File::open(file_path).map_err(|e| StreamError::Protocol(e.to_string()))?;
-            let mut buf = vec![0u8; BLOCK_SIZE as usize];
+            let mut buf = vec![0u8; piece_size as usize];
             for i in saved_indices {
-                let p_len = BLOCK_SIZE.min(data_size - (i as u64) * BLOCK_SIZE) as usize;
-                let off = base_offset as u64 + (i as u64) * BLOCK_SIZE;
+                let p_len = piece_size.min(data_size - (i as u64) * piece_size) as usize;
+                let off = base_offset as u64 + (i as u64) * piece_size;
                 if f.seek(SeekFrom::Start(off)).is_err()
                     || f.read_exact(&mut buf[..p_len]).is_err()
                     || blake_hex(&buf[..p_len]) != *piece_hashes[i].as_ref().unwrap()
@@ -691,13 +708,14 @@ impl DirectExtractEngine {
     {
         let data_size = pending.data_size;
         let data_offset = pending.data_offset;
+        let piece_size = pending.piece_size.max(64 * 1024);
         let num_pieces = pending.piece_hashes.len();
         let mut work_q = VecDeque::new();
         let mut initial_done_bytes = 0u64;
         let mut initial_done_count = 0usize;
 
         for (i, h) in pending.piece_hashes.iter().enumerate() {
-            let p_len = BLOCK_SIZE.min(data_size - (i as u64) * BLOCK_SIZE);
+            let p_len = piece_size.min(data_size - (i as u64) * piece_size);
             if h.is_some() {
                 initial_done_bytes += p_len;
                 initial_done_count += 1;
@@ -722,7 +740,8 @@ impl DirectExtractEngine {
             done_bytes: u64,
             done_count: usize,
             in_flight: Vec<u64>,
-            samples: Vec<VecDeque<(Instant, u64)>>,
+            trackers: Vec<RollingSpeedTracker>,
+            total_tracker: RollingSpeedTracker,
             dead_adapters: HashSet<usize>,
             last_save: Instant,
             dirty: usize,
@@ -736,7 +755,8 @@ impl DirectExtractEngine {
             done_bytes: initial_done_bytes,
             done_count: initial_done_count,
             in_flight: vec![0; adapters.len()],
-            samples: vec![VecDeque::new(); adapters.len()],
+            trackers: vec![RollingSpeedTracker::new(3.0); adapters.len()],
+            total_tracker: RollingSpeedTracker::new(3.0),
             dead_adapters: HashSet::new(),
             last_save: Instant::now(),
             dirty: 0,
@@ -798,8 +818,8 @@ impl DirectExtractEngine {
                             }
                         };
 
-                        let p_start = data_offset + (piece_idx as u64) * BLOCK_SIZE;
-                        let p_len = BLOCK_SIZE.min(data_size - (piece_idx as u64) * BLOCK_SIZE) as usize;
+                        let p_start = data_offset + (piece_idx as u64) * piece_size;
+                        let p_len = piece_size.min(data_size - (piece_idx as u64) * piece_size) as usize;
                         let p_end = p_start + p_len as u64 - 1;
                         let mut success = false;
                         let mut expired_hit = false;
@@ -834,16 +854,17 @@ impl DirectExtractEngine {
                                             got += chunk.len();
                                             let mut g = shared_c.lock().unwrap();
                                             g.in_flight[ad_idx] += n;
-                                            g.samples[ad_idx].push_back((Instant::now(), n));
+                                            g.trackers[ad_idx].add(n);
+                                            g.total_tracker.add(n);
                                             Ok(())
                                         })
                                         .await;
 
-                                    match read_res {
+                                     match read_res {
                                         Ok(()) if buf.len() == p_len => {
                                             let p_hash = blake_hex(&buf);
                                             let mut g = shared_c.lock().unwrap();
-                                            let write_off = base_offset as u64 + (piece_idx as u64) * BLOCK_SIZE;
+                                            let write_off = base_offset as u64 + (piece_idx as u64) * piece_size;
                                             if let Err(e) = g.file.seek(SeekFrom::Start(write_off)).and_then(|_| g.file.write_all(&buf)) {
                                                 g.fatal_err = Some(StreamError::Protocol(format!("Piece write failed: {e}")));
                                                 abort_c.request_cancel();
@@ -941,43 +962,52 @@ impl DirectExtractEngine {
             let all_finished = handles.iter().all(|h| h.is_finished());
             {
                 let mut g = shared.lock().unwrap();
-                let now = Instant::now();
-                let cutoff = now - Duration::from_secs_f64(4.0);
+                let paused = control.is_paused();
                 let mut ad_speeds = Vec::with_capacity(adapters.len());
-                let mut tot_speed = 0.0_f64;
-
-                for (i, ad) in adapters.iter().enumerate() {
-                    let dq = &mut g.samples[i];
-                    while let Some((ts, _)) = dq.front() {
-                        if *ts < cutoff {
-                            dq.pop_front();
-                        } else {
-                            break;
-                        }
+                let (tot_speed, peak_speed) = if paused {
+                    for tr in &mut g.trackers {
+                        tr.reset_window();
                     }
-                    let sum_b: u64 = dq.iter().map(|(_, b)| *b).sum();
-                    let span = dq
-                        .front()
-                        .map(|(ts, _)| now.duration_since(*ts).as_secs_f64().max(0.4))
-                        .unwrap_or(1.0);
-                    let spd = if dq.is_empty() { 0.0 } else { sum_b as f64 / span };
-                    tot_speed += spd;
-                    ad_speeds.push(AdapterSpeedSample {
-                        id: ad.info.id.clone(),
-                        name: ad.info.name.clone(),
-                        local_ip: ad.info.local_ip.clone().unwrap_or_else(|| "Default".into()),
-                        speed_bps: spd,
-                        active: !g.dead_adapters.contains(&i),
-                    });
-                }
+                    g.total_tracker.reset_window();
+                    for (i, ad) in adapters.iter().enumerate() {
+                        ad_speeds.push(AdapterSpeedSample {
+                            id: ad.info.id.clone(),
+                            name: ad.info.name.clone(),
+                            local_ip: ad.info.local_ip.clone().unwrap_or_else(|| "Default".into()),
+                            speed_bps: 0.0,
+                            active: !g.dead_adapters.contains(&i),
+                        });
+                    }
+                    (0.0, g.total_tracker.peak_bps())
+                } else {
+                    for (i, ad) in adapters.iter().enumerate() {
+                        let spd = if g.dead_adapters.contains(&i) {
+                            0.0
+                        } else {
+                            g.trackers[i].current_bps()
+                        };
+                        ad_speeds.push(AdapterSpeedSample {
+                            id: ad.info.id.clone(),
+                            name: ad.info.name.clone(),
+                            local_ip: ad.info.local_ip.clone().unwrap_or_else(|| "Default".into()),
+                            speed_bps: spd,
+                            active: !g.dead_adapters.contains(&i),
+                        });
+                    }
+                    let tot = g.total_tracker.current_bps();
+                    let pk = g.total_tracker.peak_bps();
+                    (tot, pk)
+                };
 
                 let cur_bytes = g
                     .done_bytes
                     .saturating_add(g.in_flight.iter().sum::<u64>())
                     .min(data_size);
+                let active_nets = adapters.len().saturating_sub(g.dead_adapters.len()).max(1);
                 let mode_str = format!(
-                    "Parallel 8M ({}x Net)",
-                    adapters.len().saturating_sub(g.dead_adapters.len()).max(1)
+                    "Multi-Net ({}x Net · {} streams)",
+                    active_nets,
+                    active_nets * total_threads
                 );
                 Self::emit_entry_progress(
                     on_progress,
@@ -989,6 +1019,7 @@ impl DirectExtractEngine {
                     data_offset,
                     total_size,
                     tot_speed,
+                    peak_speed,
                     g.done_count as u64,
                     num_pieces as u64,
                     ad_speeds,
@@ -1055,12 +1086,13 @@ impl DirectExtractEngine {
     {
         let rel_name = pending.name.clone();
         let is_store = pending.kind == "store";
-        let _data_offset = pending.data_offset;
+        let data_offset = pending.data_offset;
         let data_size = pending.data_size;
         let next_offset = pending.next_offset;
         let unpacked_size = pending.unpacked_size;
         let expected_crc = pending.expected_crc;
-        let num_pieces = data_size.div_ceil(BLOCK_SIZE) as usize;
+        let piece_size = pending.piece_size.max(64 * 1024);
+        let num_pieces = data_size.div_ceil(piece_size) as usize;
         let end_bytes = end_hdr();
 
         let (file_path, base_offset, target_opt) = if is_store {
@@ -1102,7 +1134,7 @@ impl DirectExtractEngine {
                 .enumerate()
                 .filter_map(|(i, h)| {
                     h.as_ref()
-                        .map(|_| BLOCK_SIZE.min(data_size - (i as u64) * BLOCK_SIZE))
+                        .map(|_| piece_size.min(data_size - (i as u64) * piece_size))
                 })
                 .sum();
             pending.synced_data = done_b;
@@ -1173,8 +1205,9 @@ impl DirectExtractEngine {
             let _ = save_state(state_path, state, None);
 
             on_log(format!(
-                "Downloading Parallel ({}x Net, {threads_per_adapter} streams/net, {num_pieces}x 8 MB blocks): {rel_name} ({})",
+                "Downloading Parallel ({}x Net, {threads_per_adapter} streams/net, {num_pieces}x {} MB blocks): {rel_name} ({})",
                 adapters.len(),
+                piece_size / (1024 * 1024),
                 fmt_bytes(Some(data_size))
             ));
         }
@@ -1241,6 +1274,23 @@ impl DirectExtractEngine {
                 .and_then(|()| f.sync_all())
                 .map_err(|e| StreamError::Protocol(e.to_string()))?;
         }
+
+        // Clear download rate to 0 B/s while external extractor runs on local disk
+        Self::emit_entry_progress(
+            on_progress,
+            state,
+            &rel_name,
+            "Decompressing (Disk)",
+            data_size,
+            data_size,
+            data_offset,
+            total_size,
+            0.0,
+            0.0,
+            0,
+            0,
+            Vec::new(),
+        );
 
         Self::unpack_temp_rar(
             extractor,
@@ -1431,7 +1481,7 @@ impl DirectExtractEngine {
         let start_t = Instant::now();
         let mut last_ui_secs = -1.0_f64;
         let mut last_sync_t = Instant::now();
-        let mut session_bytes: u64 = 0;
+        let mut speed_tracker = RollingSpeedTracker::new(3.0);
 
         let stream_res = if written < data_size {
             let remaining = data_size - written;
@@ -1443,7 +1493,7 @@ impl DirectExtractEngine {
                 crc_hasher.update(chunk);
                 let clen = chunk.len() as u64;
                 written += clen;
-                session_bytes += clen;
+                speed_tracker.add(clen);
                 let now_elapsed = start_t.elapsed().as_secs_f64();
 
                 if (written - last_synced >= SYNC_INTERVAL_BYTES)
@@ -1459,7 +1509,8 @@ impl DirectExtractEngine {
                 }
 
                 if now_elapsed - last_ui_secs >= UI_PROGRESS_INTERVAL_SECS || written == data_size {
-                    let speed = session_bytes as f64 / now_elapsed.max(0.001);
+                    let speed = speed_tracker.current_bps();
+                    let peak_speed = speed_tracker.peak_bps();
                     Self::emit_entry_progress(
                         on_progress,
                         state,
@@ -1470,6 +1521,7 @@ impl DirectExtractEngine {
                         data_offset,
                         total_size,
                         speed,
+                        peak_speed,
                         0,
                         0,
                         Vec::new(),
@@ -1533,6 +1585,7 @@ impl DirectExtractEngine {
             data_size,
             data_offset,
             total_size,
+            0.0,
             0.0,
             0,
             0,
@@ -1672,7 +1725,7 @@ impl DirectExtractEngine {
         let start_t = Instant::now();
         let mut last_ui_secs = -1.0_f64;
         let mut last_sync_t = Instant::now();
-        let mut session_bytes: u64 = 0;
+        let mut speed_tracker = RollingSpeedTracker::new(3.0);
 
         let stream_res = if written < data_size {
             let remaining = data_size - written;
@@ -1683,7 +1736,7 @@ impl DirectExtractEngine {
                 writer.write_all(chunk).map_err(|e| e.to_string())?;
                 let clen = chunk.len() as u64;
                 written += clen;
-                session_bytes += clen;
+                speed_tracker.add(clen);
                 let now_elapsed = start_t.elapsed().as_secs_f64();
 
                 if (written - last_synced >= SYNC_INTERVAL_BYTES)
@@ -1699,7 +1752,8 @@ impl DirectExtractEngine {
                 }
 
                 if now_elapsed - last_ui_secs >= UI_PROGRESS_INTERVAL_SECS || written == data_size {
-                    let speed = session_bytes as f64 / now_elapsed.max(0.001);
+                    let speed = speed_tracker.current_bps();
+                    let peak_speed = speed_tracker.peak_bps();
                     Self::emit_entry_progress(
                         on_progress,
                         state,
@@ -1710,6 +1764,7 @@ impl DirectExtractEngine {
                         data_offset,
                         total_size,
                         speed,
+                        peak_speed,
                         0,
                         0,
                         Vec::new(),
@@ -1751,6 +1806,23 @@ impl DirectExtractEngine {
         pending.synced_data = written;
         state.in_progress = Some(pending);
         let _ = save_state(state_path, state, None);
+
+        // Clear download rate to 0 B/s while external extractor runs on local disk
+        Self::emit_entry_progress(
+            on_progress,
+            state,
+            &rel_name,
+            "Decompressing (Disk)",
+            data_size,
+            data_size,
+            data_offset,
+            total_size,
+            0.0,
+            0.0,
+            0,
+            0,
+            Vec::new(),
+        );
 
         Self::unpack_temp_rar(
             extractor,
@@ -1900,14 +1972,18 @@ impl DirectExtractEngine {
                 let mut written: u64 = 0;
                 let start_t = Instant::now();
                 let mut last_ui_secs = -1.0_f64;
+                let mut speed_tracker = RollingSpeedTracker::new(3.0);
 
                 let res = reader
                     .stream_to(pack_size, |chunk| {
                         writer.write_all(chunk).map_err(|e| e.to_string())?;
-                        written += chunk.len() as u64;
+                        let clen = chunk.len() as u64;
+                        written += clen;
+                        speed_tracker.add(clen);
                         let elapsed = start_t.elapsed().as_secs_f64();
                         if elapsed - last_ui_secs >= UI_PROGRESS_INTERVAL_SECS || written == pack_size {
-                            let speed = written as f64 / elapsed.max(0.001);
+                            let speed = speed_tracker.current_bps();
+                            let peak_speed = speed_tracker.peak_bps();
                             on_progress(ProgressUpdate {
                                 status: Some(ExtractionStatus::Running),
                                 current_file: rel_name.clone(),
@@ -1917,6 +1993,7 @@ impl DirectExtractEngine {
                                 overall_bytes_done: written,
                                 overall_bytes_total: total_size,
                                 speed_bps: speed,
+                                peak_speed_bps: peak_speed,
                                 completed_files: extracted,
                                 total_unpacked_bytes: total_unpacked + written,
                                 archive_format: Some("rar4".into()),
@@ -2581,6 +2658,11 @@ impl DirectExtractEngine {
                                 prefix_hash: None,
                                 raw_hdr_hex: None,
                                 parallel_mode: false,
+                                piece_size: if data_size >= 16 * 1024 * 1024 {
+                                    BLOCK_SIZE
+                                } else {
+                                    2 * 1024 * 1024
+                                },
                             };
                             // Large Store entries switch cleanly to parallel 8 MB torrent-style multi-adapter mode!
                             if supports_range && data_size >= PARALLEL_THRESHOLD {
@@ -2674,6 +2756,11 @@ impl DirectExtractEngine {
                             prefix_hash: None,
                             raw_hdr_hex: Some(hex_encode(&raw_hdr_bytes)),
                             parallel_mode: false,
+                            piece_size: if data_size >= 16 * 1024 * 1024 {
+                                BLOCK_SIZE
+                            } else {
+                                2 * 1024 * 1024
+                            },
                         };
                         if supports_range && data_size >= PARALLEL_THRESHOLD {
                             return Ok(LoopExit::SwitchToParallel(entry_pending));

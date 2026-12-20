@@ -2,7 +2,7 @@
 
 pub const APP_NAME: &str = "HL DirectExtract Archive Tool";
 pub const APP_SHORT_NAME: &str = "HL DirectExtract";
-pub const APP_VERSION: &str = "1.1.0";
+pub const APP_VERSION: &str = "1.1.1";
 pub const APP_TAGLINE: &str = "Zero-Bloat Dual-Network Streaming & Resumable Archive Extractor";
 pub const REPO_URL: &str = "https://github.com/hansrajlabsofficial/HL-DirectExtract-Archive-Tool";
 pub const DISCORD_INVITE_URL: &str = "https://discord.gg/NVFeE5ygF2";
@@ -20,9 +20,9 @@ pub const ATTRIBUTION_STATEMENT: &str =
 pub const FOOTER_TEXT: &str = "© 2026 | Developed by HL-Hansraj-Labs | All Rights Reserved.";
 
 // Dual-Network & Torrent-Style Parallel Piece Constants
-pub const THREADS_PER_ADAPTER: usize = 6; // Parallel HTTP streams per active IPv4 adapter
+pub const THREADS_PER_ADAPTER: usize = 8; // Parallel TCP HTTP streams per active IPv4 adapter
 pub const BLOCK_SIZE: u64 = 8 * 1024 * 1024; // 8 MiB parallel piece size + BLAKE2b piece hash
-pub const PARALLEL_THRESHOLD: u64 = 16 * 1024 * 1024; // >= 16 MiB uses multi-thread + dual-net
+pub const PARALLEL_THRESHOLD: u64 = 4 * 1024 * 1024; // >= 4 MiB uses multi-thread + multi-net
 pub const FIXER_OUTER_CHUNK_SIZE: u64 = 100 * 1024 * 1024; // 100 MiB outer resumable patch chunk
 pub const PARALLEL_SAVE_SECS: f64 = 2.0; // Flush + fsync + state checkpoint interval in parallel mode
 pub const OVERLAP_BYTES: u64 = 64 * 1024; // 64 KiB overlap check on sequential resume
