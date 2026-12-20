@@ -26,6 +26,9 @@
 
 ## Key Features
 
+- **Dual-Network & Multi-Adapter Binding:** Automatically detects active Windows IPv4 adapters with Default Gateways (LAN / Wi-Fi / USB 5G), binds outgoing HTTP streams per adapter (`reqwest::ClientBuilder::local_address` — Rust equivalent of `SourceAddressAdapter`), supports per-adapter alternate URLs for IP-locked hosts, and fails over cleanly if an adapter drops.
+- **Torrent-Style 8 MiB BLAKE2b Piece Verification:** Entries >= 16 MiB split into 8 MiB blocks downloaded across `6` parallel streams per adapter, verified with 128-bit BLAKE2b piece digests and periodic `sync_all()`, re-queuing only damaged blocks on crash/resume.
+- **Universal Game Archive Fixer (RAR5 / RAR4 / ZIP64):** Built-in scanner + `UnRAR.exe` / `7z.exe` integrity checker that isolates corrupt byte spans into 100 MiB chunks (fetched in 8 MiB sub-parts across multiple adapters) and patches corrupted archive files in-place with `patch_state.json` resume.
 - **Async Pipelined Rust I/O Engine:** Uses a compact Tokio I/O runtime, TCP keep-alive/nodelay connection pooling, preallocated 256 KiB reusable chunk buffer pool, bounded backpressure (2 MiB max in-flight queue), and 512 KiB sequential disk buffering (`BufWriter`) for full line-speed throughput.
 - **Game-Safe CPU & Priority Isolation:** Sets `THREAD_PRIORITY_BELOW_NORMAL` on streaming threads and spawns external extractors with `BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW`, plus zero-CPU `watch`-channel pause & async token-bucket rate limiting so active games never stutter.
 - **Store Mode (`m0`) — Zero Extra Storage:** Streams file payloads into `<target>.rarpart` inside the output directory, computes hardware-accelerated SIMD CRC32 (`crc32fast`), fsyncs checkpoints every 2 MiB / 2 seconds, and atomically renames on completion.
@@ -55,7 +58,9 @@ HL-DirectExtract-Archive-Tool/
 │   ├── io_tuning.rs            # Thread/process priority tuning, Tokio I/O pool, ChunkBufferPool
 │   ├── utils.rs                # Volume checks, disk space guards, SIMD CRC32, path sanitizer
 │   ├── rar_parser.rs           # RAR5/RAR4 binary header codecs & encryption inspection
-│   ├── http_stream.rs          # Pooled reqwest streaming, pipelined prefetch, rate limiter
+│   ├── http_stream.rs          # Pooled reqwest streaming, per-IP binding, host headers, rate limit
+│   ├── network_adapters.rs     # Active Windows IPv4 + gateway detection & public IP probing
+│   ├── archive_fixer.rs        # Universal RAR5/RAR4/ZIP64 scanner & in-place byte patcher
 │   ├── state_store.rs          # Atomic .tmp+.bak+mirror state & unique game temp dirs
 │   ├── engine.rs               # Async DirectExtractEngine (RAR5 Store/Compressed + RAR4)
 │   ├── setup_manager.rs        # Drive detection, shortcuts, settings/history, uninstall
@@ -96,8 +101,11 @@ iscc installer\HL-DirectExtract.iss
 
 ### CLI Commands
 ```bash
-# Headless extraction mode
+# Headless extraction mode (dual-network, 6 streams/adapter by default)
 HL-DirectExtract-Archive-Tool.exe --cli --url "<DIRECT_ARCHIVE_URL>" --out "D:\Extracted" --state "E:\ResumeTemp"
+
+# Scan or repair a corrupted RAR5 / RAR4 / ZIP64 archive in-place
+HL-DirectExtract-Archive-Tool.exe --fix-archive "D:\Downloads\Game.rar" --url "<DIRECT_ARCHIVE_URL>"
 
 # Create Desktop & Start Menu shortcuts
 HL-DirectExtract-Archive-Tool.exe --setup-shortcuts

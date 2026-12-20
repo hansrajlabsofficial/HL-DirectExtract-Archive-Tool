@@ -37,6 +37,28 @@ pub fn configure_background_child_command(cmd: &mut Command) {
     let _ = cmd;
 }
 
+/// Prevent Windows from entering standby sleep while high-throughput extraction is running
+/// (`SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)`).
+pub fn set_keep_awake(enable: bool) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Power::{
+            SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
+        };
+        let flags = if enable {
+            ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+        } else {
+            ES_CONTINUOUS
+        };
+        // SAFETY: Setting current thread execution state flags has no memory safety invariants.
+        unsafe {
+            let _ = SetThreadExecutionState(flags);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = enable;
+}
+
 /// Create a minimal-footprint Tokio multi-threaded runtime optimized for I/O-bound workloads
 /// without spawning excessive CPU-hogging worker threads.
 pub fn build_io_runtime() -> std::io::Result<tokio::runtime::Runtime> {

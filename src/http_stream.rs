@@ -7,6 +7,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_DISPOSITION, C
 use reqwest::{Client, Proxy, StatusCode};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
@@ -16,6 +17,10 @@ use url::Url;
 pub enum StreamError {
     #[error("Extraction paused/stopped by user.")]
     Cancelled,
+    #[error("HTTP link expired or IP-locked: {0}")]
+    LinkExpired(String),
+    #[error("Overlap or byte-range mismatch: {0}")]
+    OverlapMismatch(String),
     #[error("Stream interrupted unexpectedly ({0} bytes remaining)")]
     Eof(usize),
     #[error("{0}")]
@@ -175,17 +180,27 @@ pub fn make_archive_id(filename: &str, total_size: Option<u64>, etag: &str, raw_
     hex
 }
 
-pub fn build_http_client(
+/// Build an HTTP client optionally bound to a specific local IPv4 network adapter
+/// (native Rust equivalent of `SourceAddressAdapter`), with connection pooling & keep-alive.
+pub fn build_http_client_for_ip(
+    local_ip: Option<&str>,
     proxy_url: Option<&str>,
     connect_timeout_secs: f64,
     read_timeout_secs: f64,
+    pool_size: usize,
 ) -> Result<Client, String> {
     let mut builder = Client::builder()
         .tcp_nodelay(true)
         .tcp_keepalive(Some(Duration::from_secs(20)))
-        .pool_max_idle_per_host(4)
+        .pool_max_idle_per_host(pool_size.max(4))
         .connect_timeout(Duration::from_secs_f64(connect_timeout_secs.max(1.0)))
         .read_timeout(Duration::from_secs_f64(read_timeout_secs.max(1.0)));
+
+    if let Some(ip_str) = local_ip.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(v4) = ip_str.parse::<Ipv4Addr>() {
+            builder = builder.local_address(IpAddr::V4(v4));
+        }
+    }
 
     if let Some(p) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
         let valid_proxy = validate_http_url(p, true)?;
@@ -198,9 +213,27 @@ pub fn build_http_client(
         .map_err(|e| format!("Failed initializing HTTP client: {e}"))
 }
 
-fn build_headers(custom: &HashMap<String, String>) -> HeaderMap {
+pub fn build_http_client(
+    proxy_url: Option<&str>,
+    connect_timeout_secs: f64,
+    read_timeout_secs: f64,
+) -> Result<Client, String> {
+    build_http_client_for_ip(None, proxy_url, connect_timeout_secs, read_timeout_secs, 10)
+}
+
+/// Construct default + host-aware headers (including bzzhr/buzzheavier/fafda referer injection).
+pub fn headers_for_url(raw_url: &str, custom: &HashMap<String, String>) -> HeaderMap {
     let mut map = HeaderMap::new();
     map.insert(USER_AGENT, HeaderValue::from_static(DEFAULT_USER_AGENT));
+    if let Ok(parsed) = Url::parse(raw_url.trim()) {
+        let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+        if host.contains("bzzhr") || host.contains("buzzheavier") || host.contains("fafda") {
+            map.insert(
+                HeaderName::from_static("referer"),
+                HeaderValue::from_static("https://bzzhr.to/"),
+            );
+        }
+    }
     for (k, v) in custom {
         let trimmed = k.trim();
         if trimmed.is_empty() {
@@ -223,7 +256,7 @@ pub async fn probe_remote_archive(
     headers: &HashMap<String, String>,
 ) -> Result<ProbeMetadata, String> {
     let url = validate_http_url(raw_url, false)?;
-    let mut hdrs = build_headers(headers);
+    let mut hdrs = headers_for_url(&url, headers);
     hdrs.insert(RANGE, HeaderValue::from_static("bytes=0-0"));
 
     let resp = client
@@ -283,16 +316,23 @@ pub async fn probe_remote_archive(
     })
 }
 
-/// Open a streaming HTTP response starting at `start_offset` if supported.
-pub async fn open_stream(
+/// Open a bounded or open-ended streaming HTTP response starting at `start_offset`.
+pub async fn open_stream_range(
     client: &Client,
     raw_url: &str,
     start_offset: u64,
+    end_offset: Option<u64>,
+    expected_total: Option<u64>,
     headers: &HashMap<String, String>,
-) -> Result<(reqwest::Response, bool), String> {
-    let url = validate_http_url(raw_url, false)?;
-    let mut hdrs = build_headers(headers);
-    if start_offset > 0 {
+) -> Result<(reqwest::Response, bool), StreamError> {
+    let url = validate_http_url(raw_url, false).map_err(StreamError::Protocol)?;
+    let mut hdrs = headers_for_url(&url, headers);
+    if let Some(end) = end_offset {
+        let val = format!("bytes={start_offset}-{end}");
+        if let Ok(hv) = HeaderValue::from_str(&val) {
+            hdrs.insert(RANGE, hv);
+        }
+    } else if start_offset > 0 {
         let val = format!("bytes={start_offset}-");
         if let Ok(hv) = HeaderValue::from_str(&val) {
             hdrs.insert(RANGE, hv);
@@ -304,41 +344,68 @@ pub async fn open_stream(
         .headers(hdrs)
         .send()
         .await
-        .map_err(|e| format!("Stream connection failed: {e}"))?;
+        .map_err(|e| StreamError::Transport(format!("Stream connection failed: {e}")))?;
 
     let status = resp.status();
-    if status == StatusCode::FORBIDDEN || status == StatusCode::NOT_FOUND {
-        return Err(format!(
-            "HTTP {}: Link expired or inaccessible. Paste a fresh link and resume — your progress is safely preserved.",
+    if matches!(
+        status,
+        StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::GONE
+    ) {
+        return Err(StreamError::LinkExpired(format!(
+            "HTTP {}: Link expired or inaccessible on this network.",
             status.as_u16()
-        ));
+        )));
     }
 
-    if start_offset > 0 {
+    if start_offset > 0 || end_offset.is_some() {
         if status == StatusCode::PARTIAL_CONTENT {
             let cr_raw = resp
                 .headers()
                 .get(CONTENT_RANGE)
                 .and_then(|v| v.to_str().ok());
             match parse_content_range(cr_raw) {
-                Some((start, _, _)) if start == start_offset => return Ok((resp, true)),
+                Some((start, _, total_opt)) if start == start_offset => {
+                    if let (Some(exp), Some(got)) = (expected_total, total_opt) {
+                        if exp != got {
+                            return Err(StreamError::OverlapMismatch(format!(
+                                "Archive size changed on server ({got} != {exp})."
+                            )));
+                        }
+                    }
+                    return Ok((resp, true));
+                }
                 _ => {
-                    return Err(format!(
+                    return Err(StreamError::OverlapMismatch(format!(
                         "Server returned invalid byte range ({}). Resume aborted.",
                         cr_raw.unwrap_or("missing")
-                    ));
+                    )));
                 }
             }
         }
-        if status == StatusCode::OK {
+        if status == StatusCode::OK && end_offset.is_none() {
             return Ok((resp, false));
         }
     }
 
     if !status.is_success() {
-        return Err(format!("HTTP error {} opening stream.", status));
+        return Err(StreamError::Transport(format!(
+            "HTTP error {} opening stream.",
+            status
+        )));
     }
     Ok((resp, true))
+}
+
+/// Backward-compatible wrapper opening a sequential byte-range stream.
+pub async fn open_stream(
+    client: &Client,
+    raw_url: &str,
+    start_offset: u64,
+    headers: &HashMap<String, String>,
+) -> Result<(reqwest::Response, bool), String> {
+    open_stream_range(client, raw_url, start_offset, None, None, headers)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 enum PipelineMsg {

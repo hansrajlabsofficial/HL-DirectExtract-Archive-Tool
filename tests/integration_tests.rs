@@ -1,20 +1,26 @@
 //! Comprehensive Rust integration & unit tests for HL DirectExtract Archive Tool.
 
 use crc32fast::Hasher;
+use hl_directextract::archive_fixer::{
+    build_patch_plan, parse_corrupt_names_from_lines, patch_corrupted_regions, scan_archive,
+};
 use hl_directextract::constants::{
-    APP_MAINTAINER, CORE_AUTHOR, DISCORD_INVITE_URL, FIRST_LAUNCH_URLS, FOOTER_TEXT,
+    APP_MAINTAINER, BLOCK_SIZE, CORE_AUTHOR, DISCORD_INVITE_URL, FIRST_LAUNCH_URLS, FOOTER_TEXT,
     RAR4_SIGNATURE, RAR5_SIGNATURE, REPO_URL,
 };
-use hl_directextract::engine::DirectExtractEngine;
+use hl_directextract::engine::{BoundAdapter, DirectExtractEngine};
 use hl_directextract::gui::bridge::AppBridge;
 use hl_directextract::gui::EMBEDDED_UI_HTML;
 use hl_directextract::http_stream::{
-    extract_filename, make_archive_id, parse_content_range, validate_http_url,
+    build_http_client_for_ip, extract_filename, headers_for_url, make_archive_id,
+    parse_content_range, validate_http_url,
 };
 use hl_directextract::io_tuning::{build_io_runtime, ChunkBufferPool};
 use hl_directextract::models::{
-    ExtractionConfig, ExtractionStatus, PromptKind, TransferControl,
+    ExtractionConfig, ExtractionStatus, NetworkAdapterInfo, PendingEntry, PromptKind,
+    TransferControl,
 };
+use hl_directextract::network_adapters::parse_ipconfig_adapters;
 use hl_directextract::rar_parser::{
     encode_vint, has_rar5_encryption, make_rar5_header, parse_rar5_file_header, read_vint_buf,
 };
@@ -36,7 +42,7 @@ use hl_directextract::updater::{
     check_latest_release, download_release_asset, is_newer_version, parse_semver,
     select_release_asset,
 };
-use hl_directextract::utils::{fmt_bytes, fmt_duration, safe_target_path};
+use hl_directextract::utils::{blake_hex, fmt_bytes, fmt_duration, safe_target_path};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -276,6 +282,13 @@ fn test_attribution_footer_and_embedded_ui_compliance() {
         "postDownloadModal",
         "pdStarGitHubBtn",
         "pdSubmitBtn",
+        "dualNetChk",
+        "detectAdaptersBtn",
+        "netTelemetryRow",
+        "tabFixerBtn",
+        "fixerView",
+        "fixerScanBtn",
+        "fixerPatchBtn",
     ] {
         assert!(EMBEDDED_UI_HTML.contains(&format!("id=\"{id}\"")), "Missing UI id {id}");
     }
@@ -697,4 +710,253 @@ fn test_telemetry_and_updater_validation() {
     assert_eq!(boot["app"]["core_author"], CORE_AUTHOR);
     let snap = bridge.get_snapshot().unwrap();
     assert_eq!(snap["running"], false);
+}
+
+#[test]
+fn test_dual_network_ipconfig_parser_and_host_headers() {
+    let sample = r#"
+Windows IP Configuration
+
+Ethernet adapter Ethernet:
+   Connection-specific DNS Suffix  . : lan
+   IPv4 Address. . . . . . . . . . . : 192.168.1.44(Preferred)
+   Subnet Mask . . . . . . . . . . . : 255.255.255.0
+   Default Gateway . . . . . . . . . : 192.168.1.1
+
+Wireless LAN adapter Wi-Fi:
+   IPv4 Address. . . . . . . . . . . : 10.42.0.15(Preferred)
+   Default Gateway . . . . . . . . . : fe80::1%12
+                                       10.42.0.1
+
+Ethernet adapter Disconnected USB:
+   IPv4 Address. . . . . . . . . . . : 169.254.12.9
+   Default Gateway . . . . . . . . . :
+"#;
+
+    let adapters = parse_ipconfig_adapters(sample);
+    assert_eq!(adapters.len(), 2);
+    assert_eq!(adapters[0].0, "Ethernet adapter Ethernet");
+    assert_eq!(adapters[0].1, "192.168.1.44");
+    assert_eq!(adapters[1].0, "Wireless LAN adapter Wi-Fi");
+    assert_eq!(adapters[1].1, "10.42.0.15");
+
+    let hdrs = headers_for_url("https://bzzhr.to/download/abc", &HashMap::new());
+    assert_eq!(
+        hdrs.get("Referer").and_then(|v| v.to_str().ok()),
+        Some("https://bzzhr.to/")
+    );
+
+    let h1 = blake_hex(b"HL-DirectExtract-8MiB-Piece");
+    assert_eq!(h1.len(), 32);
+    assert_eq!(h1, blake_hex(b"HL-DirectExtract-8MiB-Piece"));
+}
+
+#[test]
+fn test_parallel_8mib_rar5_dual_adapter_download_and_piece_verification() {
+    // 18 MiB single entry exceeds PARALLEL_THRESHOLD (16 MiB) -> 3 pieces (8 + 8 + 2 MiB)
+    let payload_len = 18 * 1024 * 1024;
+    let payload: Vec<u8> = (0usize..payload_len)
+        .map(|i| ((i.wrapping_mul(31) ^ (i >> 5)) & 0xFF) as u8)
+        .collect();
+    let archive = build_rar5_store_archive(&[("Game/huge_pak.bin", &payload)]);
+
+    let (url1, sd1, h1) = spawn_range_http_server(archive.clone(), 0);
+    let (url2, sd2, h2) = spawn_range_http_server(archive, 0);
+
+    let tmp = TempDir::new().unwrap();
+    let out_dir = tmp.path().join("out");
+    let state_dir = tmp.path().join("state");
+
+    let preselected = vec![
+        NetworkAdapterInfo {
+            id: "net1".into(),
+            name: "Simulated LAN".into(),
+            local_ip: Some("127.0.0.1".into()),
+            public_ip: "203.0.113.10".into(),
+            url: Some(url1.clone()),
+            ..Default::default()
+        },
+        NetworkAdapterInfo {
+            id: "net2".into(),
+            name: "Simulated 5G".into(),
+            local_ip: Some("127.0.0.2".into()),
+            public_ip: "203.0.113.20".into(),
+            url: Some(url2.clone()),
+            ..Default::default()
+        },
+    ];
+    let mut adapter_urls = HashMap::new();
+    adapter_urls.insert("127.0.0.1".into(), url1.clone());
+    adapter_urls.insert("127.0.0.2".into(), url2);
+
+    let cfg = ExtractionConfig {
+        url: url1.clone(),
+        out_dir: out_dir.to_string_lossy().into_owned(),
+        state_dir: state_dir.to_string_lossy().into_owned(),
+        dual_network_enabled: true,
+        threads_per_adapter: 2,
+        adapter_urls,
+        preselected_adapters: Some(preselected),
+        safety_buffer_bytes: 512 * 1024,
+        ..Default::default()
+    };
+
+    let rt = build_io_runtime().unwrap();
+    let engine = DirectExtractEngine::new();
+    let control = TransferControl::new();
+    let mut saw_parallel_progress = false;
+
+    let summary = rt
+        .block_on(engine.run(
+            &cfg,
+            &control,
+            |_| {},
+            |upd| {
+                if upd.pieces_total == 3 {
+                    saw_parallel_progress = true;
+                }
+            },
+            |_, _| true,
+        ))
+        .unwrap();
+
+    assert_eq!(summary.status, ExtractionStatus::Completed);
+    assert_eq!(summary.completed_files, 1);
+    assert!(saw_parallel_progress, "Expected 8 MiB parallel piece telemetry");
+    let extracted_file = out_dir.join("Game").join("huge_pak.bin");
+    let disk_bytes = fs::read(&extracted_file).unwrap();
+    assert_eq!(disk_bytes.len(), payload.len());
+    assert_eq!(disk_bytes, payload);
+
+    // Verify 8 MiB disk verification clears ONLY damaged pieces while preserving valid ones
+    let part_file = tmp.path().join("damaged.rarpart");
+    let mut corrupted = payload.clone();
+    corrupted[BLOCK_SIZE as usize + 123] ^= 0xFF; // corrupt piece #1 only
+    fs::write(&part_file, &corrupted).unwrap();
+
+    let pend = PendingEntry {
+        kind: "store".into(),
+        name: "Game/huge_pak.bin".into(),
+        hdr_offset: 0,
+        data_offset: 0,
+        data_size: payload_len as u64,
+        next_offset: payload_len as u64,
+        unpacked_size: payload_len as u64,
+        expected_crc: None,
+        comp_method: 0,
+        prefix_len: 0,
+        synced_data: payload_len as u64,
+        raw_hdr_hex: None,
+        prefix_hash: None,
+        parallel_mode: true,
+        piece_hashes: vec![
+            Some(blake_hex(&payload[0..BLOCK_SIZE as usize])),
+            Some(blake_hex(&payload[BLOCK_SIZE as usize..(2 * BLOCK_SIZE as usize)])),
+            Some(blake_hex(&payload[(2 * BLOCK_SIZE as usize)..])),
+        ],
+    };
+
+    let bound = vec![BoundAdapter {
+        info: NetworkAdapterInfo {
+            id: "test".into(),
+            name: "Local".into(),
+            local_ip: None,
+            public_ip: "127.0.0.1".into(),
+            url: Some(url1.clone()),
+            ..Default::default()
+        },
+        url: url1,
+        client: build_http_client_for_ip(None, None, 10.0, 20.0, 4).unwrap(),
+    }];
+
+    // Point data_offset inside archive to match Game/huge_pak.bin start
+    let mut pend_with_off = pend;
+    let scan = scan_archive(&{
+        let p = tmp.path().join("ref.rar");
+        fs::write(&p, build_rar5_store_archive(&[("Game/huge_pak.bin", &payload)])).unwrap();
+        p
+    }, &mut |_| {}).unwrap();
+    let payload_off = scan.entries[0].end + 1 - payload_len as u64;
+    pend_with_off.data_offset = payload_off;
+
+    let verified = rt
+        .block_on(DirectExtractEngine::verify_parallel_pieces_on_disk(
+            &bound,
+            &HashMap::new(),
+            &part_file,
+            0,
+            &pend_with_off,
+            true,
+            Some(scan.file_size),
+            &mut |_| {},
+        ))
+        .unwrap()
+        .unwrap();
+    assert!(verified[0].is_some());
+    assert!(verified[1].is_none(), "Damaged piece #1 should be re-queued");
+    assert!(verified[2].is_some());
+
+    sd1.store(true, Ordering::SeqCst);
+    sd2.store(true, Ordering::SeqCst);
+    let _ = h1.join();
+    let _ = h2.join();
+}
+
+#[test]
+fn test_archive_fixer_scan_and_in_place_byte_patch() {
+    let parsed = parse_corrupt_names_from_lines(&[
+        "Checksum error in Game/data01.pak".to_string(),
+        "Data Error  :  Game/data02.pak".to_string(),
+    ]);
+    assert!(parsed.contains(&"Game/data01.pak".to_string()));
+    assert!(parsed.contains(&"Game/data02.pak".to_string()));
+
+    let a_data = vec![0x11u8; 400_000];
+    let b_data = vec![0x5Au8; 600_000];
+    let pristine = build_rar5_store_archive(&[("a.bin", &a_data), ("b.bin", &b_data)]);
+
+    let tmp = TempDir::new().unwrap();
+    let damaged_path = tmp.path().join("corrupt.rar");
+    let mut damaged = pristine.clone();
+    // Corrupt 200 KB in the middle of b.bin payload (near end of archive)
+    let corrupt_start = pristine.len() - 400_000;
+    for byte in &mut damaged[corrupt_start..corrupt_start + 200_000] {
+        *byte = 0x00;
+    }
+    fs::write(&damaged_path, &damaged).unwrap();
+
+    let report = scan_archive(&damaged_path, &mut |_| {}).unwrap();
+    assert_eq!(report.format, "RAR5");
+    assert_eq!(report.entries.len(), 2);
+
+    let plan = build_patch_plan(&report, &["b.bin".to_string()], 128 * 1024);
+    assert!(!plan.chunks.is_empty());
+
+    let (srv_url, shutdown, sh) = spawn_range_http_server(pristine.clone(), 0);
+    let rt = build_io_runtime().unwrap();
+    let ctrl = TransferControl::new();
+    let (done, total) = rt
+        .block_on(patch_corrupted_regions(
+            &damaged_path,
+            &plan,
+            &srv_url,
+            &HashMap::new(),
+            false,
+            Some(vec![NetworkAdapterInfo {
+                id: "default".into(),
+                name: "Loopback".into(),
+                ..Default::default()
+            }]),
+            &ctrl,
+            |_| {},
+            |_, _, _, _| {},
+        ))
+        .unwrap();
+
+    assert_eq!(done, total);
+    let repaired = fs::read(&damaged_path).unwrap();
+    assert_eq!(repaired, pristine);
+
+    shutdown.store(true, Ordering::SeqCst);
+    let _ = sh.join();
 }

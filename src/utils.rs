@@ -1,7 +1,9 @@
 //! Filesystem, disk-space, SIMD CRC32, extractor discovery, and formatting helpers.
 
-use crate::constants::INVALID_PATH_CHARS;
+use crate::constants::{INVALID_PATH_CHARS, SAFETY_BUFFER_BYTES};
 use crate::models::ExtractorInfo;
+use blake2::digest::consts::U16;
+use blake2::{Blake2b, Digest};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -133,25 +135,25 @@ pub fn get_free_space(path: &Path) -> Option<u64> {
 }
 
 /// Ensure sufficient disk space exists on output and temp volumes before writing an entry.
-pub fn check_compressed_space(
+pub fn check_compressed_space_with_buffer(
     out_dir: &Path,
     temp_dir: &Path,
     temp_needed: u64,
     out_needed: u64,
     rel_name: &str,
+    safety_buffer: u64,
 ) -> Result<(), String> {
     fs::create_dir_all(out_dir).map_err(|e| format!("Failed creating output dir: {e}"))?;
     fs::create_dir_all(temp_dir).map_err(|e| format!("Failed creating temp dir: {e}"))?;
-    let buffer_bytes: u64 = 1024 * 1024;
 
     if is_same_volume(out_dir, temp_dir) {
         if let Some(free_bytes) = get_free_space(out_dir) {
             let total_needed = temp_needed
                 .saturating_add(out_needed)
-                .saturating_add(buffer_bytes);
+                .saturating_add(safety_buffer);
             if free_bytes < total_needed {
                 return Err(format!(
-                    "Insufficient disk space for '{rel_name}'! Available: {}, Needed (temp + extracted): ~{}",
+                    "Insufficient disk space for '{rel_name}' (with safety buffer)! Available: {}, Needed (temp + extracted): ~{}",
                     fmt_bytes(Some(free_bytes)),
                     fmt_bytes(Some(total_needed))
                 ));
@@ -159,7 +161,7 @@ pub fn check_compressed_space(
         }
     } else {
         if let Some(free_temp) = get_free_space(temp_dir) {
-            let req = temp_needed.saturating_add(buffer_bytes);
+            let req = temp_needed.saturating_add(safety_buffer);
             if free_temp < req {
                 return Err(format!(
                     "Insufficient space in temp folder ({}) for '{rel_name}'! Available: {}, Needed: ~{}",
@@ -170,7 +172,7 @@ pub fn check_compressed_space(
             }
         }
         if let Some(free_out) = get_free_space(out_dir) {
-            let req = out_needed.saturating_add(buffer_bytes);
+            let req = out_needed.saturating_add(safety_buffer);
             if free_out < req {
                 return Err(format!(
                     "Insufficient space in output folder ({}) for '{rel_name}'! Available: {}, Needed: ~{}",
@@ -182,6 +184,56 @@ pub fn check_compressed_space(
         }
     }
     Ok(())
+}
+
+pub fn check_compressed_space(
+    out_dir: &Path,
+    temp_dir: &Path,
+    temp_needed: u64,
+    out_needed: u64,
+    rel_name: &str,
+) -> Result<(), String> {
+    check_compressed_space_with_buffer(
+        out_dir,
+        temp_dir,
+        temp_needed,
+        out_needed,
+        rel_name,
+        SAFETY_BUFFER_BYTES,
+    )
+}
+
+pub fn check_store_space(
+    out_dir: &Path,
+    needed: u64,
+    rel_name: &str,
+    safety_buffer: u64,
+) -> Result<(), String> {
+    fs::create_dir_all(out_dir).map_err(|e| format!("Failed creating output dir: {e}"))?;
+    if let Some(free) = get_free_space(out_dir) {
+        let req = needed.saturating_add(safety_buffer);
+        if free < req {
+            return Err(format!(
+                "Insufficient disk space in '{}' for '{rel_name}'! Available: {}, Needed: ~{}",
+                out_dir.display(),
+                fmt_bytes(Some(free)),
+                fmt_bytes(Some(req))
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Compute fast torrent-style 128-bit BLAKE2b piece hash (32-char lowercase hex).
+pub fn blake_hex(data: &[u8]) -> String {
+    let mut hasher = Blake2b::<U16>::new();
+    hasher.update(data);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(32);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
 }
 
 fn find_in_path(name: &str) -> Option<PathBuf> {

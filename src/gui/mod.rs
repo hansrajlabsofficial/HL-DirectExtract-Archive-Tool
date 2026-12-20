@@ -238,6 +238,12 @@ pub fn launch_gui(start_hidden: bool) -> Result<(), String> {
                             .add_filter("Settings", &["json"])
                             .pick_file()
                             .map(|p| p.to_string_lossy().into_owned()),
+                        DialogKind::PickArchive => rfd::FileDialog::new()
+                            .set_parent(&window)
+                            .add_filter("Archives", &["rar", "zip"])
+                            .add_filter("All files", &["*"])
+                            .pick_file()
+                            .map(|p| p.to_string_lossy().into_owned()),
                     };
                     *reply.lock().unwrap() = Some(chosen);
                     notify.notify_one();

@@ -72,8 +72,10 @@ pub fn read_vint_buf(buf: &[u8], mut off: usize) -> Result<(u64, usize), String>
     Err("Invalid RAR5 varint (exceeds 10 bytes)".to_string())
 }
 
-/// Check whether a RAR5 file header extra area contains an encryption record (`rec_type == 0x01`).
-pub fn has_rar5_encryption(extra: &[u8]) -> bool {
+/// Inspect RAR5 extra area for encryption (`0x01`) or redirection/symlink (`0x04`) records.
+pub fn inspect_rar5_extra(extra: &[u8]) -> (bool, bool) {
+    let mut encrypted = false;
+    let mut is_redir = false;
     let mut p = 0;
     let n = extra.len();
     while p < n {
@@ -87,12 +89,35 @@ pub fn has_rar5_encryption(extra: &[u8]) -> bool {
         }
         if let Ok((rec_type, _)) = read_vint_buf(extra, p) {
             if rec_type == 0x01 {
-                return true;
+                encrypted = true;
+            } else if rec_type == 0x04 {
+                is_redir = true;
             }
         }
         p = rec_end;
     }
-    false
+    (encrypted, is_redir)
+}
+
+/// Check whether a RAR5 file header extra area contains an encryption record (`rec_type == 0x01`).
+pub fn has_rar5_encryption(extra: &[u8]) -> bool {
+    inspect_rar5_extra(extra).0
+}
+
+/// Validate a raw RAR5 header byte block against its embedded CRC32 checksum.
+pub fn verify_rar5_raw_header(raw_hdr_bytes: &[u8]) -> bool {
+    if raw_hdr_bytes.len() < 7 {
+        return false;
+    }
+    let expected = u32::from_le_bytes([
+        raw_hdr_bytes[0],
+        raw_hdr_bytes[1],
+        raw_hdr_bytes[2],
+        raw_hdr_bytes[3],
+    ]);
+    let mut hasher = Hasher::new();
+    hasher.update(&raw_hdr_bytes[4..]);
+    hasher.finalize() == expected
 }
 
 /// Parse a RAR5 file header block (`type == 2`) from `body` buffer starting at `off`.

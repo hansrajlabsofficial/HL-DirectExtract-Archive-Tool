@@ -1,5 +1,6 @@
-//! Typed data models, settings, state, and telemetry DTOs.
+//! Typed data models, settings, state, network adapter info, and telemetry DTOs.
 
+use crate::constants::{SAFETY_BUFFER_BYTES, THREADS_PER_ADAPTER};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -59,6 +60,26 @@ impl ExtractorInfo {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct NetworkAdapterInfo {
+    pub id: String,
+    pub name: String,
+    pub local_ip: Option<String>,
+    pub public_ip: String,
+    pub url: Option<String>,
+    pub enabled: bool,
+    pub same_public_ip_warning: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AdapterSpeedSample {
+    pub id: String,
+    pub name: String,
+    pub local_ip: String,
+    pub speed_bps: f64,
+    pub active: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProbeResult {
     pub url: String,
@@ -86,6 +107,11 @@ pub struct ExtractionConfig {
     pub bandwidth_limit_mbps: f64,
     pub connect_timeout_secs: f64,
     pub read_timeout_secs: f64,
+    pub dual_network_enabled: bool,
+    pub threads_per_adapter: usize,
+    pub adapter_urls: HashMap<String, String>, // local_ip -> alternate URL for IP-locked mirrors
+    pub preselected_adapters: Option<Vec<NetworkAdapterInfo>>,
+    pub safety_buffer_bytes: u64,
 }
 
 impl Default for ExtractionConfig {
@@ -100,6 +126,11 @@ impl Default for ExtractionConfig {
             bandwidth_limit_mbps: 0.0,
             connect_timeout_secs: 30.0,
             read_timeout_secs: 60.0,
+            dual_network_enabled: true,
+            threads_per_adapter: THREADS_PER_ADAPTER,
+            adapter_urls: HashMap::new(),
+            preselected_adapters: None,
+            safety_buffer_bytes: SAFETY_BUFFER_BYTES,
         }
     }
 }
@@ -121,6 +152,9 @@ pub struct ProgressUpdate {
     pub peak_temp_bytes: u64,
     pub archive_format: Option<String>,
     pub is_solid: bool,
+    pub pieces_done: u64,
+    pub pieces_total: u64,
+    pub adapter_speeds: Vec<AdapterSpeedSample>,
 }
 
 #[derive(Debug, Clone)]
@@ -153,6 +187,14 @@ pub struct PendingEntry {
     pub comp_method: u8,
     #[serde(default)]
     pub prefix_len: usize,
+    #[serde(default)]
+    pub piece_hashes: Vec<Option<String>>,
+    #[serde(default)]
+    pub prefix_hash: Option<String>,
+    #[serde(default)]
+    pub raw_hdr_hex: Option<String>,
+    #[serde(default)]
+    pub parallel_mode: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -209,7 +251,7 @@ pub struct ArchiveState {
 }
 
 fn default_schema_version() -> u32 {
-    2
+    3
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -231,6 +273,8 @@ pub struct AppSettings {
     pub proxy_url: String,
     pub auto_check_updates: bool,
     pub auto_install_updates: bool,
+    pub dual_network_enabled: bool,
+    pub threads_per_adapter: usize,
 }
 
 impl Default for AppSettings {
@@ -252,6 +296,8 @@ impl Default for AppSettings {
             proxy_url: String::new(),
             auto_check_updates: true,
             auto_install_updates: false,
+            dual_network_enabled: true,
+            threads_per_adapter: THREADS_PER_ADAPTER,
         }
     }
 }

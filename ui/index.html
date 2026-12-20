@@ -487,7 +487,13 @@ dialog p { line-height: 1.65; white-space: pre-line; color: var(--text-muted); m
       <div class="drives-strip" id="drivesStrip"></div>
 
       <details>
-        <summary>Advanced Options · Extractor Override & HTTP Headers</summary>
+        <summary>Advanced Options · Dual-Network, Extractor &amp; HTTP Headers</summary>
+        <label style="margin-top:8px"><input type="checkbox" id="dualNetChk" checked> Dual-Network Binding (route traffic across all active IPv4 adapters)</label>
+        <div class="row" style="margin-top:6px">
+          <button type="button" id="detectAdaptersBtn">Detect Network Adapters</button>
+          <span class="capacity push" id="adaptersSummary">Click detect or start transfer to probe adapters</span>
+        </div>
+        <div id="adapterUrlsBox" style="margin-top:8px"></div>
         <label for="extInput">Custom UnRAR.exe or 7z.exe Path (Optional)</label>
         <div class="field">
           <input type="text" id="extInput" placeholder="Auto-detected if installed">
@@ -553,6 +559,7 @@ dialog p { line-height: 1.65; white-space: pre-line; color: var(--text-muted); m
         <small id="ramMetric">System RAM: --</small>
         <small class="push" id="queueMetric">Queued: 0</small>
       </div>
+      <div id="netTelemetryRow" class="mono" style="font-size:11.5px;color:#c7c8e2;display:none"></div>
     </aside>
   </div>
 
@@ -561,6 +568,7 @@ dialog p { line-height: 1.65; white-space: pre-line; color: var(--text-muted); m
       <div class="tabs">
         <button type="button" class="tab-btn active" id="tabHistoryBtn">Recent Extractions</button>
         <button type="button" class="tab-btn" id="tabLogBtn">Live Activity Log</button>
+        <button type="button" class="tab-btn" id="tabFixerBtn">Archive Fixer</button>
         <button type="button" class="tab-btn" id="tabBugBtn">Bug Report</button>
       </div>
       <div class="push row" id="sectionTools">
@@ -585,6 +593,35 @@ dialog p { line-height: 1.65; white-space: pre-line; color: var(--text-muted); m
       </table>
     </div>
     <div id="logBox" class="log-box"></div>
+    <div id="fixerView" class="bug-panel">
+      <div class="row">
+        <h2 class="row">Universal Archive Fixer (RAR5 / RAR4 / ZIP64)</h2>
+        <span class="push capacity">Repairs only corrupted byte regions in-place using multi-network ranges</span>
+      </div>
+      <label for="fixerPath">Local Corrupted Archive File (.rar / .zip)</label>
+      <div class="field">
+        <input type="text" id="fixerPath" placeholder="Select a partially corrupted RAR5, RAR4, or ZIP64 archive">
+        <button type="button" id="fixerBrowseBtn">Browse</button>
+        <button type="button" id="fixerScanBtn">Scan &amp; Verify</button>
+      </div>
+      <div class="credit-card" id="fixerSummaryCard" style="margin-top:10px">
+        <div id="fixerStageTxt">Select an archive file and click Scan &amp; Verify to locate damaged byte offsets.</div>
+        <div id="fixerCorruptList" class="mono" style="margin-top:6px;color:var(--text-muted)"></div>
+        <div id="fixerBarWrap" style="display:none;margin-top:8px">
+          <div class="track" style="background:var(--border-soft);margin:4px 0"><div id="fixerBar" style="height:100%;background:var(--accent);width:0%"></div></div>
+          <small id="fixerProgressTxt" style="color:var(--text-muted)"></small>
+        </div>
+      </div>
+      <label for="fixerUrl">Clean Remote Archive URL (for byte-range patching)</label>
+      <div class="field">
+        <input type="url" id="fixerUrl" placeholder="https://example.com/archive.rar">
+        <button type="button" id="fixerUseUrlBtn">Use Active</button>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <button type="button" class="primary" id="fixerPatchBtn" style="margin-top:0;width:auto;padding:10px 20px">Patch Corrupted Regions</button>
+        <button type="button" id="fixerCancelBtn" disabled>Cancel Patch</button>
+      </div>
+    </div>
     <div id="bugView" class="bug-panel">
       <form id="bugForm" style="border:none;box-shadow:none;padding:0;background:transparent">
         <div class="row">
@@ -669,6 +706,9 @@ dialog p { line-height: 1.65; white-space: pre-line; color: var(--text-muted); m
     <div class="field"><input type="number" min="0" max="100000" step="0.1" id="capInput" required></div>
     <label for="proxyInput">HTTP / HTTPS Proxy (Optional)</label>
     <div class="field"><input type="url" pattern="https?://.+" id="proxyInput" placeholder="http://127.0.0.1:8080"></div>
+    <label for="threadsInput">Parallel Streams Per Network Adapter (1–16 · Default 6)</label>
+    <div class="field"><input type="number" min="1" max="16" step="1" id="threadsInput" value="6"></div>
+    <label><input type="checkbox" id="prefsDualNetChk"> Enable dual/multi-network IPv4 binding &amp; failover</label>
     <label><input type="checkbox" id="nightChk"> Dark mode</label>
     <label><input type="checkbox" id="audioChk"> Play completion and error sound alerts</label>
     <label><input type="checkbox" id="bgChk"> Keep running in system tray on close</label>
@@ -720,9 +760,9 @@ dialog p { line-height: 1.65; white-space: pre-line; color: var(--text-muted); m
   </div>
   <div class="credit-card" style="margin-top:8px">
     <div><strong>Core Features Summary</strong></div>
-    <div>• Zero-bloat on-the-fly HTTP streaming for RAR5 &amp; RAR4 archives</div>
-    <div>• Isolated Resume/Temp drive checkpoints with CRC32 integrity verification</div>
-    <div>• Background system tray execution, native setup/uninstall &amp; GitHub auto-updater</div>
+    <div>• Dual-network IPv4 binding (LAN / Wi-Fi / USB 5G) with 8 MiB BLAKE2b piece verification</div>
+    <div>• Zero-bloat on-the-fly streaming for RAR5 &amp; RAR4 + Universal Archive Byte Fixer</div>
+    <div>• Isolated Resume/Temp checkpoints, system tray, setup wizard &amp; GitHub auto-updater</div>
   </div>
   <label><input type="checkbox" id="aboutAutoUpdateChk"> Automatically check for updates on startup</label>
   <label><input type="checkbox" id="aboutAutoInstallChk"> Automatically download &amp; install new releases</label>
@@ -848,6 +888,10 @@ function syncFormFromCfg() {
   $('extInput').value = cfg.custom_extractor_path || '';
   $('capInput').value = cfg.bandwidth_limit_mbps ?? 0;
   $('proxyInput').value = cfg.proxy_url || '';
+  $('threadsInput').value = cfg.threads_per_adapter ?? 6;
+  const dual = cfg.dual_network_enabled !== false;
+  $('dualNetChk').checked = dual;
+  $('prefsDualNetChk').checked = dual;
   $('nightChk').checked = !!cfg.dark_mode;
   $('audioChk').checked = cfg.audio_alerts !== false;
   $('bgChk').checked = cfg.minimize_to_tray_on_close !== false;
@@ -857,6 +901,55 @@ function syncFormFromCfg() {
   $('aboutAutoUpdateChk').checked = cfg.auto_check_updates !== false;
   $('aboutAutoInstallChk').checked = !!cfg.auto_install_updates;
   applyTheme();
+}
+
+let detectedAdapters = [];
+
+function renderAdaptersUI(adapters) {
+  detectedAdapters = adapters || [];
+  const box = $('adapterUrlsBox');
+  const sum = $('adaptersSummary');
+  if (!detectedAdapters.length) {
+    sum.textContent = 'Default Windows network route';
+    box.innerHTML = '';
+    return;
+  }
+  const activeCount = detectedAdapters.length;
+  sum.textContent = `${activeCount} adapter(s) detected`;
+  const existingVals = readAdapterUrlsMap();
+  box.innerHTML = '';
+  detectedAdapters.forEach((ad, idx) => {
+    const ip = ad.local_ip || '';
+    const pub = ad.public_ip ? ` -> Public: ${ad.public_ip}` : '';
+    const row = document.createElement('div');
+    row.style.marginBottom = '8px';
+    const lbl = document.createElement('label');
+    lbl.style.margin = '4px 0';
+    lbl.textContent = `Net ${idx + 1}: ${ad.name} (${ip || 'default'}${pub})`;
+    row.appendChild(lbl);
+    if (ip) {
+      const inp = document.createElement('input');
+      inp.type = 'url';
+      inp.dataset.adapterIp = ip;
+      inp.placeholder = `Optional alternate/IP-locked URL for ${ad.name} (${ip})`;
+      inp.value = existingVals[ip] || '';
+      inp.style.width = '100%';
+      row.appendChild(inp);
+    }
+    box.appendChild(row);
+  });
+}
+
+function readAdapterUrlsMap() {
+  const map = {};
+  const box = $('adapterUrlsBox');
+  if (!box) return map;
+  for (const inp of box.querySelectorAll('input[data-adapter-ip]')) {
+    const ip = inp.dataset.adapterIp;
+    const val = inp.value.trim();
+    if (ip && val) map[ip] = val;
+  }
+  return map;
 }
 
 function readHeadersMap() {
@@ -880,6 +973,8 @@ function collectSettingsFromUI() {
     custom_extractor_path: $('extInput').value.trim(),
     bandwidth_limit_mbps: Number($('capInput').value || 0),
     proxy_url: $('proxyInput').value.trim(),
+    threads_per_adapter: Math.min(16, Math.max(1, Number($('threadsInput').value || 6))),
+    dual_network_enabled: $('dualNetChk').checked,
     dark_mode: $('nightChk').checked,
     audio_alerts: $('audioChk').checked,
     minimize_to_tray_on_close: $('bgChk').checked,
@@ -1014,7 +1109,8 @@ async function poll() {
     $('archiveName').textContent = a.name || 'No active transfers';
     $('transferState').textContent = snap.paused ? 'Paused' : (a.stage || 'Ready');
     $('entryName').textContent = a.file ? `${a.file}` : (on ? 'Preparing stream...' : 'Idle');
-    $('entryMode').textContent = a.mode ? `Mode: ${a.mode} | Files: ${a.completed_files || 0}` : '';
+    const pcsText = a.pieces_total > 0 ? ` | Pieces: ${a.pieces_done || 0}/${a.pieces_total}` : '';
+    $('entryMode').textContent = a.mode ? `Mode: ${a.mode} | Files: ${a.completed_files || 0}${pcsText}` : '';
 
     $('bar').style.width = `${a.pct || 0}%`;
     $('pct').textContent = on ? `${(a.pct || 0).toFixed(1)}%` : '';
@@ -1042,6 +1138,20 @@ async function poll() {
       populateDriveSelectors(snap.drives);
     }
     $('queueMetric').textContent = `Queued: ${snap.queued || 0}`;
+
+    const netRow = $('netTelemetryRow');
+    if (on && !snap.paused && a.adapter_speeds && a.adapter_speeds.length > 0) {
+      netRow.style.display = 'block';
+      netRow.textContent = a.adapter_speeds
+        .map((s) => `${s.name}: ${fmtBytes(s.speed_bps || 0)}/s`)
+        .join(' | ');
+    } else {
+      netRow.style.display = 'none';
+    }
+
+    if (snap.fixer) {
+      renderFixerState(snap.fixer);
+    }
 
     const hKey = JSON.stringify(snap.history || []);
     if (lastHistoryKey !== hKey) {
@@ -1139,9 +1249,13 @@ window.addEventListener('pywebviewready', async () => {
   $('aboutVer').textContent = bootstrapData.app.version;
   syncFormFromCfg();
   populateDriveSelectors(bootstrapData.drives);
+  if (bootstrapData.network_adapters && bootstrapData.network_adapters.length) {
+    renderAdaptersUI(bootstrapData.network_adapters);
+  }
   updateShortcutStatusLabel(bootstrapData.shortcuts);
   await refreshSpaces();
   await poll();
+  api.detect_network_adapters(false).then(renderAdaptersUI).catch(() => {});
 
   if (bootstrapData.first_run) {
     $('wizDest').value = cfg.default_out_dir || '';
@@ -1360,6 +1474,7 @@ $('entryForm').onsubmit = async (ev) => {
       ...collectSettingsFromUI(),
       url: $('urlInput').value.trim(),
       custom_headers: readHeadersMap(),
+      adapter_urls: readAdapterUrlsMap(),
     };
     await api.submit_job(payload);
     cfg = await api.save_settings(payload);
@@ -1477,21 +1592,99 @@ $('wizSaveBtn').onclick = async () => {
   } catch (e) { showError(e); }
 };
 
+function renderFixerState(fx) {
+  if (!fx) return;
+  $('fixerScanBtn').disabled = !!fx.running;
+  $('fixerPatchBtn').disabled = !!fx.running || !fx.patch_ranges_count;
+  $('fixerCancelBtn').disabled = !fx.running;
+  if (fx.message) {
+    const fmt = fx.format ? `[${fx.format} · ${fmtBytes(fx.file_size || 0)} · ${fx.entry_count || 0} entries] ` : '';
+    $('fixerStageTxt').textContent = `${fmt}${fx.message}`;
+  }
+  const corruptEl = $('fixerCorruptList');
+  if (fx.corrupt_files && fx.corrupt_files.length) {
+    corruptEl.textContent = `Affected entries (${fx.corrupt_files.length}): ` + fx.corrupt_files.slice(0, 8).join(', ') + (fx.corrupt_files.length > 8 ? ' ...' : '');
+  } else {
+    corruptEl.textContent = '';
+  }
+  const wrap = $('fixerBarWrap');
+  if (fx.running || fx.pct > 0) {
+    wrap.style.display = 'block';
+    $('fixerBar').style.width = `${fx.pct || 0}%`;
+    const spd = fx.rate > 0 ? ` · ${fmtBytes(fx.rate)}/s` : '';
+    $('fixerProgressTxt').textContent = `${fx.stage || ''} ${(fx.pct || 0).toFixed(1)}%${spd}`;
+  } else {
+    wrap.style.display = 'none';
+  }
+}
+
 function switchBottomTab(tab) {
   currentTab = tab;
   $('tabHistoryBtn').classList.toggle('active', tab === 'history');
   $('tabLogBtn').classList.toggle('active', tab === 'logs');
+  $('tabFixerBtn').classList.toggle('active', tab === 'fixer');
   $('tabBugBtn').classList.toggle('active', tab === 'bug');
   $('historyView').style.display = tab === 'history' ? 'block' : 'none';
   $('logBox').classList.toggle('show', tab === 'logs');
+  $('fixerView').classList.toggle('show', tab === 'fixer');
   $('bugView').classList.toggle('show', tab === 'bug');
   $('statusFilter').style.display = tab === 'history' ? 'flex' : 'none';
-  $('clearSectionBtn').style.display = tab === 'bug' ? 'none' : 'flex';
+  $('clearSectionBtn').style.display = (tab === 'bug' || tab === 'fixer') ? 'none' : 'flex';
 }
 
 $('tabHistoryBtn').onclick = () => switchBottomTab('history');
 $('tabLogBtn').onclick = () => switchBottomTab('logs');
+$('tabFixerBtn').onclick = () => switchBottomTab('fixer');
 $('tabBugBtn').onclick = () => switchBottomTab('bug');
+
+$('dualNetChk').onchange = () => { $('prefsDualNetChk').checked = $('dualNetChk').checked; };
+$('prefsDualNetChk').onchange = () => { $('dualNetChk').checked = $('prefsDualNetChk').checked; };
+$('detectAdaptersBtn').onclick = async () => {
+  if (!api) return;
+  $('detectAdaptersBtn').disabled = true;
+  $('adaptersSummary').textContent = 'Probing active IPv4 adapters & public IPs...';
+  try {
+    const list = await api.detect_network_adapters(true);
+    renderAdaptersUI(list);
+  } catch (e) { showError(e); } finally { $('detectAdaptersBtn').disabled = false; }
+};
+
+$('fixerBrowseBtn').onclick = async () => {
+  if (!api) return;
+  try {
+    const p = await api.browse_archive();
+    if (p) $('fixerPath').value = p;
+  } catch (e) { showError(e); }
+};
+$('fixerUseUrlBtn').onclick = () => {
+  if ($('urlInput').value.trim()) $('fixerUrl').value = $('urlInput').value.trim();
+};
+$('fixerScanBtn').onclick = async () => {
+  if (!api) return;
+  const p = $('fixerPath').value.trim();
+  if (!p) { showError('Please choose an archive file first.'); return; }
+  $('fixerScanBtn').disabled = true;
+  $('fixerStageTxt').textContent = 'Scanning archive headers & running integrity verification...';
+  try {
+    const res = await api.scan_archive(p);
+    renderFixerState(res);
+  } catch (e) { showError(e); } finally { $('fixerScanBtn').disabled = false; }
+};
+$('fixerPatchBtn').onclick = async () => {
+  if (!api) return;
+  const p = $('fixerPath').value.trim();
+  const u = $('fixerUrl').value.trim();
+  if (!p || !u) { showError('Please provide both the local archive path and clean remote URL.'); return; }
+  try {
+    await api.patch_archive({
+      archive_path: p,
+      url: u,
+      dual_network_enabled: $('dualNetChk').checked,
+      adapter_urls: readAdapterUrlsMap(),
+    });
+  } catch (e) { showError(e); }
+};
+$('fixerCancelBtn').onclick = () => api && api.cancel_fixer();
 $('bugNavBtn').onclick = () => {
   switchBottomTab('bug');
   if (!$('bugLink').value.trim() && $('urlInput').value.trim()) {

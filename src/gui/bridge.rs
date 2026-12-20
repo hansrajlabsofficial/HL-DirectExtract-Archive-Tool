@@ -1,16 +1,21 @@
 //! Thread-safe JS-to-Rust RPC bridge powering the desktop WebView UI.
 
+use crate::archive_fixer::{
+    build_patch_plan, patch_corrupted_regions, run_integrity_test, scan_archive, ArchiveScanReport,
+    PatchPlan,
+};
 use crate::constants::{
     APP_MAINTAINER, APP_NAME, APP_TAGLINE, APP_VERSION, ATTRIBUTION_STATEMENT, CORE_AUTHOR,
-    FOOTER_TEXT, REPO_URL,
+    FOOTER_TEXT, REPO_URL, THREADS_PER_ADAPTER,
 };
 use crate::engine::DirectExtractEngine;
 use crate::http_stream::{extract_filename, validate_http_url};
 use crate::io_tuning::apply_background_io_thread_priority;
 use crate::models::{
-    AppSettings, ExtractionConfig, ExtractionStatus, HistoryEntry, PromptKind, TransferControl,
-    UpdateInfo,
+    AdapterSpeedSample, AppSettings, ExtractionConfig, ExtractionStatus, HistoryEntry,
+    NetworkAdapterInfo, PromptKind, TransferControl, UpdateInfo,
 };
+use crate::network_adapters::{detect_working_adapters, probe_url_on_adapter};
 use crate::setup_manager::{
     create_desktop_shortcut, create_start_menu_shortcuts, detect_available_drives,
     find_inno_uninstaller, get_volume_info, get_windows_startup, load_history, load_settings,
@@ -43,6 +48,7 @@ pub enum DialogKind {
     PickImage,
     PickSaveSettings,
     PickLoadSettings,
+    PickArchive,
 }
 
 #[derive(Debug, Clone)]
@@ -81,6 +87,25 @@ struct ActiveState {
     completed_files: u64,
     unpacked_bytes: u64,
     peak_temp: u64,
+    pieces_done: u64,
+    pieces_total: u64,
+    adapter_speeds: Vec<AdapterSpeedSample>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct FixerState {
+    running: bool,
+    stage: String,
+    archive_path: String,
+    format: String,
+    file_size: u64,
+    entry_count: usize,
+    corrupt_files: Vec<String>,
+    patch_ranges_count: usize,
+    patch_total_bytes: u64,
+    pct: f64,
+    rate: f64,
+    message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,6 +141,9 @@ struct QueuedJob {
     proxy_url: String,
     bandwidth_limit_mbps: f64,
     headers: HashMap<String, String>,
+    dual_network_enabled: bool,
+    threads_per_adapter: usize,
+    adapter_urls: HashMap<String, String>,
 }
 
 pub struct BridgeInner {
@@ -125,6 +153,9 @@ pub struct BridgeInner {
     logs: VecDeque<String>,
     active: Option<ActiveState>,
     probed_cache: HashMap<String, ProbedCacheEntry>,
+    adapters: Vec<NetworkAdapterInfo>,
+    fixer_state: FixerState,
+    last_scan: Option<(ArchiveScanReport, PatchPlan)>,
     latest_update: Option<UpdateInfo>,
     update_state: UpdateState,
     worker_running: bool,
@@ -137,6 +168,7 @@ pub struct BridgeInner {
 pub struct AppBridge {
     inner: Arc<Mutex<BridgeInner>>,
     control: TransferControl,
+    fixer_control: TransferControl,
     prompt_notify: Arc<Notify>,
     ui_sender: Option<Arc<dyn Fn(UiCommand) + Send + Sync>>,
 }
@@ -166,6 +198,9 @@ impl AppBridge {
                 logs,
                 active: None,
                 probed_cache: HashMap::new(),
+                adapters: Vec::new(),
+                fixer_state: FixerState::default(),
+                last_scan: None,
                 latest_update: None,
                 update_state: UpdateState {
                     stage: "idle".into(),
@@ -178,6 +213,7 @@ impl AppBridge {
                 prompt_answer: None,
             })),
             control: TransferControl::new(),
+            fixer_control: TransferControl::new(),
             prompt_notify: Arc::new(Notify::new()),
             ui_sender,
         }
@@ -296,6 +332,7 @@ impl AppBridge {
             "browse_folder" => Ok(Value::String(self.ask_dialog(DialogKind::PickFolder).await.unwrap_or_default())),
             "browse_extractor" => Ok(Value::String(self.ask_dialog(DialogKind::PickExe).await.unwrap_or_default())),
             "browse_screenshot" => Ok(Value::String(self.ask_dialog(DialogKind::PickImage).await.unwrap_or_default())),
+            "browse_archive" => Ok(Value::String(self.ask_dialog(DialogKind::PickArchive).await.unwrap_or_default())),
             "export_settings" => {
                 let path_opt = self.ask_dialog(DialogKind::PickSaveSettings).await;
                 if let Some(p) = path_opt {
@@ -379,9 +416,29 @@ impl AppBridge {
             }
             "complete_first_run" => self.complete_first_run(&a0),
             "create_shortcuts" | "remove_shortcuts" | "browse_folder" | "browse_extractor"
-            | "browse_screenshot" | "export_settings" | "import_settings" | "submit_bug"
-            | "get_post_download_telemetry" | "submit_transfer_review" | "open_folder"
-            | "open_external" => self.dispatch_rpc(method, vec![a0]).await,
+            | "browse_screenshot" | "browse_archive" | "export_settings" | "import_settings"
+            | "submit_bug" | "get_post_download_telemetry" | "submit_transfer_review"
+            | "open_folder" | "open_external" => self.dispatch_rpc(method, vec![a0]).await,
+            "detect_network_adapters" => {
+                let test_pub = a0.as_bool().unwrap_or(true);
+                self.detect_network_adapters_rpc(test_pub).await
+            }
+            "probe_adapter_url" => {
+                let url = a0.as_str().unwrap_or("");
+                let local_ip = a1.as_str().filter(|s| !s.trim().is_empty());
+                let expected_size = a2.as_u64();
+                self.probe_adapter_url_rpc(url, local_ip, expected_size).await
+            }
+            "scan_archive" => {
+                let path = a0.as_str().unwrap_or("");
+                self.scan_archive_rpc(path).await
+            }
+            "patch_archive" => self.patch_archive_rpc(&a0).await,
+            "cancel_fixer" => {
+                self.fixer_control.request_cancel();
+                self.log("Cancelling archive fixer operation...");
+                Ok(Value::Null)
+            }
             "get_volumes" => {
                 let out = a0.as_str().unwrap_or("");
                 let st = a1.as_str().unwrap_or("");
@@ -497,6 +554,8 @@ impl AppBridge {
                 "windows": cfg!(windows),
             },
             "drives": detect_available_drives(),
+            "network_adapters": g.adapters,
+            "threads_per_adapter_default": THREADS_PER_ADAPTER,
             "inno_installed": find_inno_uninstaller().is_some(),
         }))
     }
@@ -566,6 +625,13 @@ impl AppBridge {
             .get("auto_install_updates")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        g.settings.dual_network_enabled = data
+            .get("dual_network_enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(g.settings.dual_network_enabled);
+        if let Some(tpa) = data.get("threads_per_adapter").and_then(|v| v.as_u64()) {
+            g.settings.threads_per_adapter = (tpa as usize).clamp(1, 16);
+        }
         g.settings.first_run_completed = true;
 
         set_windows_startup(g.settings.launch_at_startup);
@@ -715,6 +781,19 @@ impl AppBridge {
             .get("custom_headers")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default();
+        let adapter_urls: HashMap<String, String> = data
+            .get("adapter_urls")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let dual_network_enabled = data
+            .get("dual_network_enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(saved.dual_network_enabled);
+        let threads_per_adapter = data
+            .get("threads_per_adapter")
+            .and_then(|v| v.as_u64())
+            .map(|v| (v as usize).clamp(1, 16))
+            .unwrap_or_else(|| saved.threads_per_adapter.clamp(1, 16));
 
         let started_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
         let job_id = Uuid::new_v4().simple().to_string()[..12].to_string();
@@ -777,6 +856,9 @@ impl AppBridge {
             proxy_url: saved.proxy_url,
             bandwidth_limit_mbps: saved.bandwidth_limit_mbps,
             headers,
+            dual_network_enabled,
+            threads_per_adapter,
+            adapter_urls,
         };
 
         let should_spawn = {
@@ -822,6 +904,14 @@ impl AppBridge {
                 next
             };
 
+            let preselected_adapters = {
+                let g = self.inner.lock().unwrap();
+                if g.adapters.is_empty() {
+                    None
+                } else {
+                    Some(g.adapters.clone())
+                }
+            };
             let cfg = ExtractionConfig {
                 url: job.url.clone(),
                 out_dir: job.out_dir.clone(),
@@ -830,6 +920,10 @@ impl AppBridge {
                 headers: job.headers.clone(),
                 proxy_url: job.proxy_url.clone(),
                 bandwidth_limit_mbps: job.bandwidth_limit_mbps,
+                dual_network_enabled: job.dual_network_enabled,
+                threads_per_adapter: job.threads_per_adapter,
+                adapter_urls: job.adapter_urls.clone(),
+                preselected_adapters,
                 ..Default::default()
             };
 
@@ -900,6 +994,9 @@ impl AppBridge {
                                 completed_files: upd.completed_files,
                                 unpacked_bytes: upd.total_unpacked_bytes,
                                 peak_temp: upd.peak_temp_bytes,
+                                pieces_done: upd.pieces_done,
+                                pieces_total: upd.pieces_total,
+                                adapter_speeds: upd.adapter_speeds,
                             });
                         }
                         if upd.status == Some(ExtractionStatus::Running) {
@@ -1043,12 +1140,255 @@ impl AppBridge {
             "update": g.update_state,
             "resources": get_live_system_resources(),
             "drives": detect_available_drives(),
+            "adapters": g.adapters,
+            "fixer": g.fixer_state,
             "extractor": {
                 "available": ext.available(),
                 "kind": ext.kind,
                 "path": ext.path.unwrap_or_default(),
             },
         }))
+    }
+
+    async fn detect_network_adapters_rpc(&self, test_public_ip: bool) -> Result<Value, String> {
+        let adapters = detect_working_adapters(test_public_ip).await;
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.adapters = adapters.clone();
+        }
+        let summary: Vec<String> = adapters
+            .iter()
+            .map(|a| {
+                if !a.public_ip.is_empty() {
+                    format!("{} ({} -> {})", a.name, a.local_ip.as_deref().unwrap_or("default"), a.public_ip)
+                } else {
+                    format!("{} ({})", a.name, a.local_ip.as_deref().unwrap_or("default"))
+                }
+            })
+            .collect();
+        self.log(format!("Active network adapter(s): {}", summary.join(" | ")));
+        serde_json::to_value(adapters).map_err(|e| e.to_string())
+    }
+
+    async fn probe_adapter_url_rpc(
+        &self,
+        raw_url: &str,
+        local_ip: Option<&str>,
+        expected_size: Option<u64>,
+    ) -> Result<Value, String> {
+        let url = validate_http_url(raw_url, false)?;
+        let proxy = self.inner.lock().unwrap().settings.proxy_url.clone();
+        let hdrs = HashMap::new();
+        let info = probe_url_on_adapter(
+            &url,
+            local_ip,
+            &hdrs,
+            expected_size,
+            if proxy.is_empty() { None } else { Some(&proxy) },
+        )
+        .await?;
+        Ok(json!({
+            "ok": true,
+            "filename": info.filename,
+            "total_size": info.total_size,
+            "supports_range": info.supports_range,
+        }))
+    }
+
+    async fn scan_archive_rpc(&self, raw_path: &str) -> Result<Value, String> {
+        let archive_path = Path::new(raw_path.trim()).to_path_buf();
+        if !archive_path.is_file() {
+            return Err("Selected archive file does not exist.".into());
+        }
+        let custom_ext = {
+            let mut g = self.inner.lock().unwrap();
+            if g.fixer_state.running {
+                return Err("Archive Fixer is already running.".into());
+            }
+            g.fixer_state = FixerState {
+                running: true,
+                stage: "Scanning".into(),
+                archive_path: archive_path.to_string_lossy().into_owned(),
+                message: "Scanning archive headers and verifying integrity...".into(),
+                ..Default::default()
+            };
+            g.settings.custom_extractor_path.clone()
+        };
+
+        let p_clone = archive_path.clone();
+        let scan_res = tokio::task::spawn_blocking(move || {
+            let mut logs = Vec::new();
+            let report = scan_archive(&p_clone, &mut |m| logs.push(m))?;
+            let ext_opt = if custom_ext.trim().is_empty() {
+                None
+            } else {
+                Some(custom_ext.as_str())
+            };
+            let (_rc, corrupt_files) = run_integrity_test(&p_clone, ext_opt)?;
+            let plan = build_patch_plan(
+                &report,
+                &corrupt_files,
+                crate::constants::FIXER_OUTER_CHUNK_SIZE,
+            );
+            Ok::<_, String>((report, corrupt_files, plan, logs))
+        })
+        .await
+        .map_err(|e| format!("Scan task panicked: {e}"))?;
+
+        match scan_res {
+            Ok((report, corrupt_files, plan, scan_logs)) => {
+                for m in scan_logs {
+                    self.log(m);
+                }
+                let st = FixerState {
+                    running: false,
+                    stage: if plan.chunks.is_empty() {
+                        "Healthy".into()
+                    } else {
+                        "Ready to Patch".into()
+                    },
+                    archive_path: report.archive_path.clone(),
+                    format: report.format.clone(),
+                    file_size: report.file_size,
+                    entry_count: report.entries.len(),
+                    corrupt_files: corrupt_files.clone(),
+                    patch_ranges_count: plan.regions.len(),
+                    patch_total_bytes: plan.total_patch_bytes,
+                    pct: 0.0,
+                    rate: 0.0,
+                    message: if plan.chunks.is_empty() {
+                        format!(
+                            "Archive {} ({}) looks intact across {} entries.",
+                            report.format,
+                            fmt_bytes(Some(report.file_size)),
+                            report.entries.len()
+                        )
+                    } else {
+                        format!(
+                            "Found {} region(s) / {} to patch ({} corrupt file(s)).",
+                            plan.regions.len(),
+                            fmt_bytes(Some(plan.total_patch_bytes)),
+                            corrupt_files.len()
+                        )
+                    },
+                };
+                {
+                    let mut g = self.inner.lock().unwrap();
+                    g.fixer_state = st.clone();
+                    g.last_scan = Some((report, plan));
+                }
+                self.log(&st.message);
+                serde_json::to_value(st).map_err(|e| e.to_string())
+            }
+            Err(err) => {
+                let mut g = self.inner.lock().unwrap();
+                g.fixer_state.running = false;
+                g.fixer_state.stage = "Error".into();
+                g.fixer_state.message = err.clone();
+                Err(err)
+            }
+        }
+    }
+
+    async fn patch_archive_rpc(&self, data: &Value) -> Result<Value, String> {
+        let raw_path = data
+            .get("archive_path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let url = validate_http_url(data.get("url").and_then(|v| v.as_str()).unwrap_or(""), false)?;
+        let adapter_urls: HashMap<String, String> = data
+            .get("adapter_urls")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+
+        let (plan, dual_net, preselected) = {
+            let mut g = self.inner.lock().unwrap();
+            if g.fixer_state.running {
+                return Err("Archive Fixer is already running.".into());
+            }
+            let (_, plan) = g
+                .last_scan
+                .clone()
+                .filter(|(rep, _)| rep.archive_path == raw_path)
+                .ok_or_else(|| "Run Archive Scan on this file first before patching.".to_string())?;
+            if plan.chunks.is_empty() {
+                return Err("No corrupted ranges detected to patch.".into());
+            }
+            let dual = data
+                .get("dual_network_enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(g.settings.dual_network_enabled);
+            let pre = if g.adapters.is_empty() {
+                None
+            } else {
+                Some(g.adapters.clone())
+            };
+            g.fixer_state.running = true;
+            g.fixer_state.stage = "Patching".into();
+            g.fixer_state.pct = 0.0;
+            g.fixer_state.message = "Patching corrupted byte ranges...".into();
+            self.fixer_control.reset();
+            (plan, dual, pre)
+        };
+
+        let bridge = self.clone();
+        let archive_path = Path::new(&raw_path).to_path_buf();
+        tokio::spawn(async move {
+            let t0 = Instant::now();
+            let res = patch_corrupted_regions(
+                &archive_path,
+                &plan,
+                &url,
+                &adapter_urls,
+                dual_net,
+                preselected,
+                &bridge.fixer_control,
+                |msg| bridge.log(msg),
+                |done_chunks, total_chunks, done_bytes, total_bytes| {
+                    let pct = if total_bytes > 0 {
+                        ((done_bytes as f64 * 100.0 / total_bytes as f64).min(100.0) * 10.0)
+                            .round()
+                            / 10.0
+                    } else if total_chunks > 0 {
+                        ((done_chunks as f64 * 100.0 / total_chunks as f64).min(100.0) * 10.0)
+                            .round()
+                            / 10.0
+                    } else {
+                        0.0
+                    };
+                    let rate = done_bytes as f64 / t0.elapsed().as_secs_f64().max(0.25);
+                    let mut g = bridge.inner.lock().unwrap();
+                    g.fixer_state.pct = pct;
+                    g.fixer_state.rate = rate;
+                    g.fixer_state.message = format!(
+                        "Patched {done_chunks}/{total_chunks} chunks ({}/{})",
+                        fmt_bytes(Some(done_bytes)),
+                        fmt_bytes(Some(total_bytes))
+                    );
+                },
+            )
+            .await;
+
+            let mut g = bridge.inner.lock().unwrap();
+            g.fixer_state.running = false;
+            g.fixer_state.rate = 0.0;
+            match res {
+                Ok((done, total)) => {
+                    g.fixer_state.stage = "Patched".into();
+                    g.fixer_state.pct = 100.0;
+                    g.fixer_state.message =
+                        format!("Patched {done}/{total} chunks successfully. Re-scan to verify.");
+                }
+                Err(err) => {
+                    g.fixer_state.stage = "Failed".into();
+                    g.fixer_state.message = err.clone();
+                }
+            }
+        });
+
+        Ok(json!({ "started": true }))
     }
 
     async fn check_for_updates(&self) -> Result<Value, String> {
