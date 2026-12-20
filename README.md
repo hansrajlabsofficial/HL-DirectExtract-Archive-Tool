@@ -21,13 +21,16 @@
 
 ## Screenshots
 
-### Dashboard & Live Telemetry
-![HL DirectExtract Dashboard](docs/screenshots/dashboard.jpg)
+### Dashboard & Multi-Network Live Combiner (v1.1.4)
+![HL DirectExtract Dashboard](docs/screenshots/dashboard.png)
+
+### Universal Archive Fixer (RAR5 / RAR4 / ZIP64)
+![Universal Archive Fixer](docs/screenshots/archive-fixer.png)
 
 ### Bug Report System
 ![Submit a Bug Report](docs/screenshots/bug-report.png)
 
-| About & Auto-Updater | Settings & Configuration |
+| About & Auto-Updater | Settings & Multi-Net Configuration |
 | :---: | :---: |
 | ![About HL DirectExtract](docs/screenshots/about.png) | ![Settings](docs/screenshots/settings.png) |
 
