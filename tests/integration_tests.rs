@@ -20,7 +20,9 @@ use hl_directextract::models::{
     ExtractionConfig, ExtractionStatus, HistoryEntry, NetworkAdapterInfo, PendingEntry, PromptKind,
     TransferControl,
 };
-use hl_directextract::network_adapters::parse_ipconfig_adapters;
+use hl_directextract::network_adapters::{
+    parse_ipconfig_adapters, run_live_speed_test_with_options,
+};
 use hl_directextract::rar_parser::{
     encode_vint, has_rar5_encryption, make_rar5_header, parse_rar5_file_header, read_vint_buf,
 };
@@ -288,6 +290,7 @@ fn test_attribution_footer_and_embedded_ui_compliance() {
         "multiNetCard",
         "mnChartSvg",
         "mnTotalNum",
+        "speedTestBtn",
         "tabFixerBtn",
         "fixerView",
         "fixerScanBtn",
@@ -762,6 +765,32 @@ Ethernet adapter Disconnected USB:
     assert_eq!(tracker.peak_bps(), 0.0, "Peak speed must wait for sustained >= 1.5s flow");
     tracker.reset_window();
     assert_eq!(tracker.current_bps(), 0.0);
+
+    // Offline multi-adapter live speed test verification against local HTTP server
+    let blob = vec![0x42u8; 4 * 1024 * 1024];
+    let (u, sd, jh) = spawn_range_http_server(blob, 0);
+    let rt = build_io_runtime().unwrap();
+    let ctrl = TransferControl::new();
+    let mut updates = 0usize;
+    let (_avg, _peak, samples) = rt
+        .block_on(run_live_speed_test_with_options(
+            vec![NetworkAdapterInfo {
+                id: "lo".into(),
+                name: "Loopback".into(),
+                ..Default::default()
+            }],
+            &[u],
+            std::time::Duration::from_millis(300),
+            1,
+            None,
+            &ctrl,
+            |_cur, _avg, _pk, _s| updates += 1,
+        ))
+        .unwrap();
+    assert!(updates >= 1);
+    assert_eq!(samples.len(), 1);
+    sd.store(true, Ordering::SeqCst);
+    let _ = jh.join();
 }
 
 #[test]

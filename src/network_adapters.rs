@@ -3,10 +3,14 @@
 
 use crate::constants::THREADS_PER_ADAPTER;
 use crate::http_stream::{build_http_client_for_ip, probe_remote_archive};
-use crate::models::NetworkAdapterInfo;
+use crate::io_tuning::apply_background_io_thread_priority;
+use crate::models::{AdapterSpeedSample, NetworkAdapterInfo, TransferControl};
+use crate::utils::RollingSpeedTracker;
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Parse Windows `ipconfig` output to extract active adapters possessing both
 /// an IPv4 address (`!= 127.*` and `!= 169.254.*`) and a non-empty Default Gateway.
@@ -271,4 +275,209 @@ pub async fn probe_url_on_adapter(
         }
     }
     Ok(meta)
+}
+
+/// Default CDN endpoints used for live multi-adapter Internet speed measurement (zero disk writes).
+const DEFAULT_SPEEDTEST_URLS: &[&str] = &[
+    "https://speed.cloudflare.com/__down?bytes=25000000",
+    "https://proof.ovh.net/files/10Mb.dat",
+];
+
+/// Run a real-time concurrent multi-adapter Internet speed test across all active IPv4
+/// network adapters for `duration_secs` (or until `control.is_cancelled()`).
+pub async fn run_live_speed_test<FProg>(
+    control: &TransferControl,
+    streams_per_adapter: usize,
+    proxy_url: Option<&str>,
+    on_progress: FProg,
+) -> Result<(f64, f64, Vec<AdapterSpeedSample>), String>
+where
+    FProg: FnMut(f64, f64, f64, Vec<AdapterSpeedSample>),
+{
+    let adapters = detect_working_adapters(true).await;
+    let urls: Vec<String> = DEFAULT_SPEEDTEST_URLS.iter().map(|s| (*s).to_string()).collect();
+    run_live_speed_test_with_options(
+        adapters,
+        &urls,
+        Duration::from_secs(10),
+        streams_per_adapter,
+        proxy_url,
+        control,
+        on_progress,
+    )
+    .await
+}
+
+/// Configurable real-time speed test helper allowing preselected adapters and test URLs.
+pub async fn run_live_speed_test_with_options<FProg>(
+    adapters: Vec<NetworkAdapterInfo>,
+    test_urls: &[String],
+    max_duration: Duration,
+    streams_per_adapter: usize,
+    proxy_url: Option<&str>,
+    control: &TransferControl,
+    mut on_progress: FProg,
+) -> Result<(f64, f64, Vec<AdapterSpeedSample>), String>
+where
+    FProg: FnMut(f64, f64, f64, Vec<AdapterSpeedSample>),
+{
+    if adapters.is_empty() || test_urls.is_empty() {
+        return Err("No active network adapters or test endpoints available.".into());
+    }
+    let streams = streams_per_adapter.clamp(1, 8);
+
+    struct SharedSpeedState {
+        trackers: Vec<RollingSpeedTracker>,
+        total_tracker: RollingSpeedTracker,
+        active_flags: Vec<bool>,
+    }
+
+    let shared = Arc::new(Mutex::new(SharedSpeedState {
+        trackers: vec![RollingSpeedTracker::new(3.0); adapters.len()],
+        total_tracker: RollingSpeedTracker::new(3.0),
+        active_flags: vec![true; adapters.len()],
+    }));
+
+    let stop_ctrl = TransferControl::new();
+    let mut handles = Vec::new();
+    let urls_own = test_urls.to_vec();
+
+    for (ad_idx, ad) in adapters.iter().enumerate() {
+        let client = build_http_client_for_ip(
+            ad.local_ip.as_deref(),
+            proxy_url,
+            5.0,
+            12.0,
+            streams + 2,
+        )?;
+        for _ in 0..streams {
+            let cli_c = client.clone();
+            let shared_c = shared.clone();
+            let ctrl_c = control.clone();
+            let stop_c = stop_ctrl.clone();
+            let urls_c = urls_own.clone();
+
+            let h = tokio::spawn(async move {
+                apply_background_io_thread_priority();
+                let mut cancel_rx = ctrl_c.subscribe_cancel();
+                let mut stop_rx = stop_c.subscribe_cancel();
+                let mut url_idx = 0usize;
+                let mut fail_streak = 0u32;
+
+                loop {
+                    if *cancel_rx.borrow() || *stop_rx.borrow() {
+                        break;
+                    }
+                    let target_url = &urls_c[url_idx % urls_c.len()];
+                    let send_fut = cli_c.get(target_url).send();
+                    let resp_res = tokio::select! {
+                        biased;
+                        _ = cancel_rx.changed() => break,
+                        _ = stop_rx.changed() => break,
+                        r = send_fut => r,
+                    };
+
+                    match resp_res {
+                        Ok(mut resp) if resp.status().is_success() => {
+                            fail_streak = 0;
+                            loop {
+                                if *cancel_rx.borrow() || *stop_rx.borrow() {
+                                    return;
+                                }
+                                let chunk_res = tokio::select! {
+                                    biased;
+                                    _ = cancel_rx.changed() => return,
+                                    _ = stop_rx.changed() => return,
+                                    c = resp.chunk() => c,
+                                };
+                                match chunk_res {
+                                    Ok(Some(bytes)) if !bytes.is_empty() => {
+                                        let n = bytes.len() as u64;
+                                        let mut g = shared_c.lock().unwrap();
+                                        g.trackers[ad_idx].add(n);
+                                        g.total_tracker.add(n);
+                                    }
+                                    Ok(Some(_)) => {}
+                                    Ok(None) | Err(_) => break,
+                                }
+                            }
+                        }
+                        _ => {
+                            fail_streak += 1;
+                            url_idx += 1;
+                            if fail_streak >= (urls_c.len() as u32 * 2) {
+                                shared_c.lock().unwrap().active_flags[ad_idx] = false;
+                                return;
+                            }
+                            tokio::select! {
+                                _ = cancel_rx.changed() => return,
+                                _ = stop_rx.changed() => return,
+                                _ = tokio::time::sleep(Duration::from_millis(120)) => {}
+                            }
+                        }
+                    }
+                }
+            });
+            handles.push(h);
+        }
+    }
+
+    let started = Instant::now();
+    loop {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let all_done = handles.iter().all(|h| h.is_finished());
+        let timed_out = started.elapsed() >= max_duration;
+        if control.is_cancelled() || timed_out {
+            stop_ctrl.request_cancel();
+        }
+
+        let (cur_bps, avg_bps, peak_bps, samples) = {
+            let mut g = shared.lock().unwrap();
+            let mut list = Vec::with_capacity(adapters.len());
+            for (i, ad) in adapters.iter().enumerate() {
+                list.push(AdapterSpeedSample {
+                    id: ad.id.clone(),
+                    name: ad.name.clone(),
+                    local_ip: ad.local_ip.clone().unwrap_or_else(|| "Default".into()),
+                    speed_bps: g.trackers[i].current_bps(),
+                    active: g.active_flags[i],
+                });
+            }
+            (
+                g.total_tracker.current_bps(),
+                g.total_tracker.avg_bps(),
+                g.total_tracker.peak_bps(),
+                list,
+            )
+        };
+        on_progress(cur_bps, avg_bps, peak_bps, samples);
+
+        if control.is_cancelled() || timed_out || all_done {
+            stop_ctrl.request_cancel();
+            break;
+        }
+    }
+
+    for h in handles {
+        let mut h = h;
+        if tokio::time::timeout(Duration::from_millis(150), &mut h).await.is_err() {
+            h.abort();
+        }
+    }
+
+    let (avg_bps, peak_bps, final_samples) = {
+        let mut g = shared.lock().unwrap();
+        let mut list = Vec::with_capacity(adapters.len());
+        for (i, ad) in adapters.iter().enumerate() {
+            list.push(AdapterSpeedSample {
+                id: ad.id.clone(),
+                name: ad.name.clone(),
+                local_ip: ad.local_ip.clone().unwrap_or_else(|| "Default".into()),
+                speed_bps: g.trackers[i].avg_bps().max(g.trackers[i].current_bps()),
+                active: g.active_flags[i],
+            });
+        }
+        (g.total_tracker.avg_bps(), g.total_tracker.peak_bps(), list)
+    };
+    Ok((avg_bps, peak_bps, final_samples))
 }

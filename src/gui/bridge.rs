@@ -15,7 +15,9 @@ use crate::models::{
     AdapterSpeedSample, AppSettings, ExtractionConfig, ExtractionStatus, HistoryEntry,
     NetworkAdapterInfo, PromptKind, TransferControl, UpdateInfo,
 };
-use crate::network_adapters::{detect_working_adapters, probe_url_on_adapter};
+use crate::network_adapters::{
+    detect_working_adapters, probe_url_on_adapter, run_live_speed_test,
+};
 use crate::setup_manager::{
     create_desktop_shortcut, create_start_menu_shortcuts, detect_available_drives,
     find_inno_uninstaller, get_volume_info, get_windows_startup, load_history, load_settings,
@@ -446,6 +448,12 @@ impl AppBridge {
             "cancel_fixer" => {
                 self.fixer_control.request_cancel();
                 self.log("Cancelling archive fixer operation...");
+                Ok(Value::Null)
+            }
+            "start_speed_test" => self.start_speed_test_rpc().await,
+            "stop_speed_test" => {
+                self.control.request_cancel();
+                self.log("Stopping live Internet speed test...");
                 Ok(Value::Null)
             }
             "get_volumes" => {
@@ -1179,6 +1187,85 @@ impl AppBridge {
             .collect();
         self.log(format!("Active network adapter(s): {}", summary.join(" | ")));
         serde_json::to_value(adapters).map_err(|e| e.to_string())
+    }
+
+    async fn start_speed_test_rpc(&self) -> Result<Value, String> {
+        let (threads, proxy) = {
+            let mut g = self.inner.lock().unwrap();
+            if g.worker_running {
+                return Err("An extraction or speed test is already running.".into());
+            }
+            g.worker_running = true;
+            g.active = Some(ActiveState {
+                stage: "Speed Test".into(),
+                name: "Live Internet Speed Test".into(),
+                file: "Probing all connected network adapters...".into(),
+                mode: "Multi-Net Speed Test".into(),
+                eta: "--:--".into(),
+                ..Default::default()
+            });
+            self.control.reset();
+            (
+                g.settings.threads_per_adapter.clamp(2, 8),
+                g.settings.proxy_url.clone(),
+            )
+        };
+
+        let bridge = self.clone();
+        tokio::spawn(async move {
+            bridge.log("Starting live real-time Internet speed test across all active adapters...");
+            let proxy_opt = if proxy.trim().is_empty() {
+                None
+            } else {
+                Some(proxy.as_str())
+            };
+            let res = run_live_speed_test(&bridge.control, threads, proxy_opt, |cur_bps, avg_bps, peak_bps, samples| {
+                let active_cnt = samples.iter().filter(|s| s.active).count().max(1);
+                let mut g = bridge.inner.lock().unwrap();
+                g.active = Some(ActiveState {
+                    stage: "Speed Test".into(),
+                    name: "Live Internet Speed Test".into(),
+                    file: format!("Testing {active_cnt} active adapter(s) concurrently..."),
+                    mode: format!("Speed Test ({active_cnt}x Net)"),
+                    pct: 0.0,
+                    file_pct: 0.0,
+                    done: 0,
+                    total: 0,
+                    rate: cur_bps,
+                    avg_rate: avg_bps,
+                    peak_rate: peak_bps,
+                    eta: "--:--".into(),
+                    adapter_speeds: samples,
+                    ..Default::default()
+                });
+            })
+            .await;
+
+            match res {
+                Ok((avg_bps, peak_bps, final_samples)) => {
+                    let per_ad: Vec<String> = final_samples
+                        .iter()
+                        .map(|s| format!("{}: {}/s", s.name, fmt_bytes(Some(s.speed_bps as u64))))
+                        .collect();
+                    bridge.log(format!(
+                        "Speed test finished — Avg: {}/s | Peak: {}/s | [{}]",
+                        fmt_bytes(Some(avg_bps as u64)),
+                        fmt_bytes(Some(peak_bps as u64)),
+                        per_ad.join(" | ")
+                    ));
+                }
+                Err(e) => {
+                    bridge.log(format!("Speed test failed: {e}"));
+                }
+            }
+
+            let mut g = bridge.inner.lock().unwrap();
+            g.worker_running = false;
+            g.active = None;
+            bridge.send_ui(UiCommand::UpdateTrayTooltip(APP_NAME.into()));
+        });
+
+        Ok(json!({ "started": true }))
     }
 
     async fn probe_adapter_url_rpc(

@@ -3,7 +3,7 @@
 ; Copyright: © 2026 | Developed by HL-Hansraj-Labs | All Rights Reserved.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.1.2"
+  #define MyAppVersion "1.1.3"
 #endif
 
 #define MyAppName "HL DirectExtract Archive Tool"
