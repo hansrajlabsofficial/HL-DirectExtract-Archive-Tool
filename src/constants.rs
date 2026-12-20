@@ -2,7 +2,7 @@
 
 pub const APP_NAME: &str = "HL DirectExtract Archive Tool";
 pub const APP_SHORT_NAME: &str = "HL DirectExtract";
-pub const APP_VERSION: &str = "1.1.1";
+pub const APP_VERSION: &str = "1.1.2";
 pub const APP_TAGLINE: &str = "Zero-Bloat Dual-Network Streaming & Resumable Archive Extractor";
 pub const REPO_URL: &str = "https://github.com/hansrajlabsofficial/HL-DirectExtract-Archive-Tool";
 pub const DISCORD_INVITE_URL: &str = "https://discord.gg/NVFeE5ygF2";

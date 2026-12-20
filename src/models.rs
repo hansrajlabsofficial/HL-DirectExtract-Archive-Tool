@@ -146,6 +146,7 @@ pub struct ProgressUpdate {
     pub overall_bytes_done: u64,
     pub overall_bytes_total: Option<u64>,
     pub speed_bps: f64,
+    pub avg_speed_bps: f64,
     pub peak_speed_bps: f64,
     pub eta_seconds: Option<f64>,
     pub completed_files: u64,

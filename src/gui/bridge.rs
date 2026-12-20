@@ -83,6 +83,7 @@ struct ActiveState {
     done: u64,
     total: u64,
     rate: f64,
+    avg_rate: f64,
     peak_rate: f64,
     eta: String,
     completed_files: u64,
@@ -994,6 +995,7 @@ impl AppBridge {
                                 done: upd.overall_bytes_done,
                                 total: upd.overall_bytes_total.unwrap_or(0),
                                 rate: if paused { 0.0 } else { upd.speed_bps },
+                                avg_rate: if paused { 0.0 } else { upd.avg_speed_bps },
                                 peak_rate: prev_peak.max(upd.peak_speed_bps),
                                 eta: if paused {
                                     "--:--".into()

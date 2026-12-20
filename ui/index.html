@@ -274,13 +274,53 @@ small { color: #bdbed8; font-size: 12px; }
 .track.thin { height: 5px; margin: 6px 0 4px; }
 #bar { height: 100%; background: linear-gradient(90deg, #835eff, #c0aaff); width: 0%; transition: width 0.2s linear; }
 #fileBar { height: 100%; background: linear-gradient(90deg, #10b981, #34d399); width: 0%; transition: width 0.2s linear; }
-#chart { width: 100%; height: 68px; display: block; }
 .metric { font-weight: 600; font-size: 16px; margin-top: 4px; }
 .metrics-grid {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
   gap: 10px;
 }
+.mn-card {
+  margin-top: 20px;
+  background: linear-gradient(135deg, #121521 0%, #171828 100%);
+  color: #f1f5f9;
+  border: 1px solid #2b2e47;
+  border-radius: 16px;
+  padding: 18px 22px;
+  display: grid;
+  grid-template-columns: minmax(230px, 1.15fr) minmax(200px, 0.95fr) minmax(260px, 1.4fr);
+  gap: 20px;
+  align-items: center;
+  box-shadow: var(--shadow);
+}
+@media (max-width: 900px) { .mn-card { grid-template-columns: 1fr; } }
+.mn-flow-wrap { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.mn-labels { display: flex; flex-direction: column; justify-content: space-between; gap: 10px; min-width: 110px; }
+.mn-ad-row { font: 600 11px/1.2 Consolas, monospace; letter-spacing: 0.4px; }
+.mn-ad-name { color: #94a3b8; text-transform: uppercase; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 132px; display: block; }
+.mn-ad-spd { font-size: 12.5px; font-weight: 700; display: block; margin-top: 2px; }
+.mn-svg-flow { flex: 1; height: 96px; min-width: 90px; overflow: visible; }
+@keyframes mnDash { to { stroke-dashoffset: -20; } }
+.mn-flow-path { fill: none; stroke-width: 2.2; stroke-dasharray: 6 4; opacity: 0.9; }
+.mn-flow-path.active { animation: mnDash 0.8s linear infinite; }
+.mn-stats { text-align: center; padding: 0 8px; }
+.mn-cap { font: 600 11px Consolas, monospace; letter-spacing: 1.4px; color: #94a3b8; text-transform: uppercase; }
+.mn-hero { font-size: 38px; font-weight: 750; letter-spacing: -1px; color: #fff; line-height: 1.1; margin: 4px 0; }
+.mn-hero small { font-size: 15px; font-weight: 500; color: #94a3b8; margin-left: 2px; }
+.mn-substats { font: 11.5px Consolas, monospace; color: #94a3b8; margin-bottom: 8px; }
+.mn-mult {
+  display: inline-block;
+  font: 600 11px Consolas, monospace;
+  color: #a5b4fc;
+  background: rgba(124, 140, 248, 0.14);
+  border: 1px solid rgba(124, 140, 248, 0.35);
+  border-radius: 7px;
+  padding: 4px 10px;
+}
+.mn-chart-box { min-width: 0; }
+.mn-chart-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
+.mn-chart-svg { width: 100%; height: 92px; display: block; }
+.mn-chart-foot { display: flex; justify-content: space-between; font: 10.5px Consolas, monospace; color: #64748b; margin-top: 2px; }
 .tag {
   font-size: 12px;
   font-weight: 570;
@@ -529,17 +569,6 @@ dialog p { line-height: 1.65; white-space: pre-line; color: var(--text-muted); m
         </div>
       </div>
 
-      <svg id="chart" viewBox="0 0 360 74" preserveAspectRatio="none">
-        <defs>
-          <linearGradient id="areaGrad" x1="0" x2="0" y1="0" y2="1">
-            <stop offset="0%" stop-color="#835eff" stop-opacity="0.45"/>
-            <stop offset="100%" stop-color="#835eff" stop-opacity="0"/>
-          </linearGradient>
-        </defs>
-        <path id="area" fill="url(#areaGrad)" d="M0 72 L360 72 V74 H0Z"/>
-        <path id="line" fill="none" stroke="#b69cff" stroke-width="2.2" d="M0 72 L360 72"/>
-      </svg>
-
       <div class="metrics-grid">
         <div>
           <small>Real Speed</small>
@@ -554,8 +583,29 @@ dialog p { line-height: 1.65; white-space: pre-line; color: var(--text-muted); m
         <small id="ramMetric">System RAM: --</small>
         <small class="push" id="queueMetric">Queued: 0</small>
       </div>
-      <div id="netTelemetryRow" class="mono" style="font-size:11.5px;color:#c7c8e2;display:none"></div>
     </aside>
+  </div>
+
+  <!-- Live Multi-Network Throughput Combiner -->
+  <div class="mn-card" id="multiNetCard">
+    <div class="mn-flow-wrap">
+      <div class="mn-labels" id="mnAdapterLabels"></div>
+      <svg class="mn-svg-flow" id="mnFlowSvg" viewBox="0 0 150 96" preserveAspectRatio="none"></svg>
+    </div>
+    <div class="mn-stats">
+      <div class="mn-cap">TOTAL SPEED</div>
+      <div class="mn-hero"><span id="mnTotalNum">0</span><small id="mnTotalUnit"> Mbps</small></div>
+      <div class="mn-substats" id="mnSubstats">AVG 0 Mbps · PEAK 0 Mbps</div>
+      <div class="mn-mult" id="mnMultBadge">READY · MULTI-NET</div>
+    </div>
+    <div class="mn-chart-box">
+      <div class="mn-chart-head">
+        <span class="mn-cap">THROUGHPUT · LAST 60S</span>
+        <span class="mn-substats" id="mnTopScale" style="margin:0">0 Mbps</span>
+      </div>
+      <svg class="mn-chart-svg" id="mnChartSvg" viewBox="0 0 320 92" preserveAspectRatio="none"></svg>
+      <div class="mn-chart-foot"><span>60s ago</span><span>now</span></div>
+    </div>
   </div>
 
   <section id="bottomSection">
@@ -835,7 +885,188 @@ let lastHistoryKey = null;
 let lastCompletedModalId = null;
 let pdTelemetryCache = {};
 let pdSelectedRating = 5;
-const rateHistory = Array(37).fill(0);
+const MN_COLORS = ['#7c8cf8', '#f59e0b', '#2dd4bf', '#f472b6', '#a78bfa'];
+const MN_WINDOW = 92; // ~60s at 650ms poll interval
+const mnSeriesHistory = []; // Array of arrays of Mbps per adapter
+
+function bpsToMbps(bps) {
+  return Math.max(0, (Number(bps) || 0) * 8 / 1000000);
+}
+
+function fmtMbpsValue(mbps) {
+  if (mbps >= 100) return `${Math.round(mbps)}`;
+  if (mbps >= 10) return `${mbps.toFixed(1)}`;
+  return `${mbps.toFixed(1)}`;
+}
+
+function niceMbpsCeil(peak) {
+  const tiers = [10, 25, 50, 100, 250, 500, 1000, 2500, 5000];
+  for (const t of tiers) {
+    if (peak <= t) return t;
+  }
+  return Math.ceil(peak / 1000) * 1000;
+}
+
+function renderMultiNetCombiner(activeState, snapAdapters, isRunning, isPaused) {
+  const liveSamples = (isRunning && !isPaused && activeState.adapter_speeds && activeState.adapter_speeds.length)
+    ? activeState.adapter_speeds
+    : null;
+
+  let adaptersView;
+  if (liveSamples) {
+    adaptersView = liveSamples;
+  } else if (snapAdapters && snapAdapters.length) {
+    const fallbackRate = (isRunning && !isPaused) ? (activeState.rate || 0) : 0;
+    adaptersView = snapAdapters.map((a, idx) => ({
+      name: a.name || `Net ${idx + 1}`,
+      speed_bps: idx === 0 ? fallbackRate : 0,
+      active: idx === 0 ? fallbackRate > 0 : false,
+    }));
+  } else {
+    const fallbackRate = (isRunning && !isPaused) ? (activeState.rate || 0) : 0;
+    adaptersView = [{ name: 'PRIMARY ROUTE', speed_bps: fallbackRate, active: fallbackRate > 0 }];
+  }
+
+  // Build left adapter labels + SVG convergence curves
+  const labelsEl = $('mnAdapterLabels');
+  const flowSvg = $('mnFlowSvg');
+  labelsEl.innerHTML = '';
+  const n = Math.min(adaptersView.length, 5);
+  const shown = adaptersView.slice(0, n);
+  let flowPaths = '';
+  const midY = 48;
+
+  shown.forEach((ad, i) => {
+    const color = MN_COLORS[i % MN_COLORS.length];
+    const mbps = bpsToMbps(ad.speed_bps);
+    const shortName = String(ad.name || `Net ${i + 1}`)
+      .replace(/^Ethernet adapter /i, '')
+      .replace(/^Wireless LAN adapter /i, '')
+      .toUpperCase();
+
+    const row = document.createElement('div');
+    row.className = 'mn-ad-row';
+    const nm = document.createElement('span');
+    nm.className = 'mn-ad-name';
+    nm.textContent = shortName;
+    const sp = document.createElement('span');
+    sp.className = 'mn-ad-spd';
+    sp.style.color = color;
+    sp.textContent = `${fmtMbpsValue(mbps)} Mbps`;
+    row.appendChild(nm);
+    row.appendChild(sp);
+    labelsEl.appendChild(row);
+
+    const y = n === 1 ? midY : 16 + (i * 64) / (n - 1);
+    const activeCls = isRunning && !isPaused && ad.speed_bps > 0 ? ' active' : '';
+    flowPaths += `<circle cx="6" cy="${y.toFixed(1)}" r="3.5" fill="${color}"/>`;
+    flowPaths += `<path class="mn-flow-path${activeCls}" stroke="${color}" d="M 10 ${y.toFixed(1)} C 45 ${y.toFixed(1)}, 55 ${midY}, 86 ${midY}"/>`;
+  });
+
+  flowPaths += `<circle cx="86" cy="${midY}" r="7" fill="none" stroke="#475569" stroke-width="1.2"/>`;
+  flowPaths += `<circle cx="86" cy="${midY}" r="3" fill="#ffffff"/>`;
+  flowPaths += `<text x="86" y="${midY - 11}" text-anchor="middle" fill="#64748b" font-family="Consolas,monospace" font-size="8" font-weight="600">COMBINED</text>`;
+  flowPaths += `<line x1="94" y1="${midY}" x2="142" y2="${midY}" stroke="#ffffff" stroke-width="3" stroke-linecap="round"/>`;
+  flowPaths += `<polygon points="140,${midY - 5} 149,${midY} 140,${midY + 5}" fill="#ffffff"/>`;
+  flowSvg.innerHTML = flowPaths;
+
+  // Center readout
+  const totalRateBps = (isRunning && !isPaused) ? (activeState.rate || 0) : 0;
+  const totalMbps = bpsToMbps(totalRateBps);
+  const avgMbps = bpsToMbps(isPaused ? 0 : (activeState.avg_rate || 0));
+  const peakMbps = bpsToMbps(activeState.peak_rate || 0);
+  $('mnTotalNum').textContent = fmtMbpsValue(totalMbps);
+  $('mnSubstats').textContent = `AVG ${fmtMbpsValue(avgMbps)} Mbps · PEAK ${fmtMbpsValue(peakMbps)} Mbps`;
+
+  let maxIdx = 0;
+  let maxSingleBps = 0;
+  shown.forEach((ad, i) => {
+    if ((ad.speed_bps || 0) > maxSingleBps) {
+      maxSingleBps = ad.speed_bps || 0;
+      maxIdx = i;
+    }
+  });
+  const activeCount = shown.filter((a) => (a.speed_bps || 0) > 1024).length;
+  if (isRunning && !isPaused && maxSingleBps > 0 && activeCount > 1) {
+    const ratio = (totalRateBps / maxSingleBps).toFixed(1);
+    const topNm = String(shown[maxIdx].name || 'PRIMARY').replace(/^Ethernet adapter /i, '').replace(/^Wireless LAN adapter /i, '').toUpperCase();
+    $('mnMultBadge').textContent = `${ratio}× ${topNm} ALONE`;
+  } else if (isRunning && !isPaused && totalRateBps > 0) {
+    $('mnMultBadge').textContent = `${shown.length} NETWORK(S) BOUND`;
+  } else {
+    $('mnMultBadge').textContent = `${shown.length} ADAPTER(S) READY`;
+  }
+
+  // Right stacked 60s chart
+  const sliceMbps = shown.map((a) => bpsToMbps(a.speed_bps));
+  mnSeriesHistory.push(sliceMbps);
+  if (mnSeriesHistory.length > MN_WINDOW) mnSeriesHistory.shift();
+
+  let maxTotalInWin = 1;
+  for (const col of mnSeriesHistory) {
+    const sum = col.reduce((acc, v) => acc + v, 0);
+    if (sum > maxTotalInWin) maxTotalInWin = sum;
+  }
+  const scaleCeil = niceMbpsCeil(maxTotalInWin);
+  $('mnTopScale').textContent = `${scaleCeil} Mbps`;
+
+  const W = 320;
+  const H = 92;
+  const padL = 44;
+  const plotW = W - padL;
+  const topY = 8;
+  const botY = H - 4;
+  const plotH = botY - topY;
+  const halfScale = Math.round(scaleCeil / 2);
+
+  let chartSvg = `<line x1="${padL}" y1="${topY}" x2="${W}" y2="${topY}" stroke="rgba(148,163,184,0.18)" stroke-width="1"/>`;
+  chartSvg += `<line x1="${padL}" y1="${topY + plotH / 2}" x2="${W}" y2="${topY + plotH / 2}" stroke="rgba(148,163,184,0.18)" stroke-width="1"/>`;
+  chartSvg += `<line x1="${padL}" y1="${botY}" x2="${W}" y2="${botY}" stroke="rgba(148,163,184,0.28)" stroke-width="1"/>`;
+  chartSvg += `<text x="0" y="${topY + 4}" fill="#64748b" font-family="Consolas,monospace" font-size="9">${scaleCeil}M</text>`;
+  chartSvg += `<text x="0" y="${topY + plotH / 2 + 3}" fill="#64748b" font-family="Consolas,monospace" font-size="9">${halfScale}M</text>`;
+
+  const len = mnSeriesHistory.length;
+  if (len >= 1) {
+    const numLayers = shown.length;
+    const xAt = (idx) => padL + (plotW * (MN_WINDOW - len + idx)) / Math.max(MN_WINDOW - 1, 1);
+
+    // Draw stacked area layers from bottom adapter to top
+    const prevStack = Array(len).fill(0);
+    for (let layer = 0; layer < numLayers; layer++) {
+      const color = MN_COLORS[layer % MN_COLORS.length];
+      const topPts = [];
+      const botPts = [];
+      for (let i = 0; i < len; i++) {
+        const v = (mnSeriesHistory[i][layer] || 0);
+        const low = prevStack[i];
+        const high = low + v;
+        prevStack[i] = high;
+        const x = xAt(i).toFixed(1);
+        const yHi = (botY - (Math.min(high, scaleCeil) / scaleCeil) * plotH).toFixed(1);
+        const yLo = (botY - (Math.min(low, scaleCeil) / scaleCeil) * plotH).toFixed(1);
+        topPts.push(`${x},${yHi}`);
+        botPts.unshift(`${x},${yLo}`);
+      }
+      if (topPts.length === 1) {
+        const x0 = xAt(0);
+        topPts.push(`${(x0 + 2).toFixed(1)},${topPts[0].split(',')[1]}`);
+        botPts.unshift(`${(x0 + 2).toFixed(1)},${botPts[0].split(',')[1]}`);
+      }
+      chartSvg += `<polygon fill="${color}" fill-opacity="0.38" points="${topPts.concat(botPts).join(' ')}"/>`;
+    }
+
+    // Combined white line on top
+    const linePts = prevStack.map((tot, i) => {
+      const x = xAt(i).toFixed(1);
+      const y = (botY - (Math.min(tot, scaleCeil) / scaleCeil) * plotH).toFixed(1);
+      return `${i === 0 ? 'M' : 'L'}${x} ${y}`;
+    });
+    if (linePts.length > 1) {
+      chartSvg += `<path d="${linePts.join(' ')}" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linejoin="round"/>`;
+    }
+  }
+  $('mnChartSvg').innerHTML = chartSvg;
+}
 let currentTab = 'history';
 
 const $ = (id) => document.getElementById(id);
@@ -1121,13 +1352,6 @@ async function poll() {
     $('filePct').textContent = a.file ? `${(a.file_pct || 0).toFixed(1)}%` : '';
 
     const rate = (on && !snap.paused) ? (a.rate || 0) : 0;
-    rateHistory.shift();
-    rateHistory.push(rate);
-    const chartMax = Math.max(...rateHistory, 1);
-    const d = 'M' + rateHistory.map((r, i) => `${i * 10} ${(72 - (60 * r) / chartMax).toFixed(1)}`).join(' L');
-    $('line').setAttribute('d', d);
-    $('area').setAttribute('d', d + ' V74 H0Z');
-
     $('speed').textContent = `${fmtBytes(rate)}/s`;
     $('peakRateBadge').textContent = (a.peak_rate && a.peak_rate > 0) ? `Peak: ${fmtBytes(a.peak_rate)}/s` : '';
     $('eta').textContent = snap.paused ? '--:--' : (a.eta || '--:--');
@@ -1141,15 +1365,7 @@ async function poll() {
     }
     $('queueMetric').textContent = `Queued: ${snap.queued || 0}`;
 
-    const netRow = $('netTelemetryRow');
-    if (on && !snap.paused && a.adapter_speeds && a.adapter_speeds.length > 0) {
-      netRow.style.display = 'block';
-      netRow.textContent = a.adapter_speeds
-        .map((s) => `${s.name}: ${fmtBytes(s.speed_bps || 0)}/s`)
-        .join(' | ');
-    } else {
-      netRow.style.display = 'none';
-    }
+    renderMultiNetCombiner(a, snap.adapters || detectedAdapters, on, !!snap.paused);
 
     if (snap.fixer) {
       renderFixerState(snap.fixer);

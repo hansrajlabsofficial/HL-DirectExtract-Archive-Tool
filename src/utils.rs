@@ -388,6 +388,8 @@ pub struct RollingSpeedTracker {
     origin: Option<Instant>,
     last_sample: Option<Instant>,
     peak_bps: f64,
+    total_bytes: u64,
+    active_secs: f64,
 }
 
 impl Default for RollingSpeedTracker {
@@ -405,6 +407,8 @@ impl RollingSpeedTracker {
             origin: None,
             last_sample: None,
             peak_bps: 0.0,
+            total_bytes: 0,
+            active_secs: 0.0,
         }
     }
 
@@ -416,7 +420,14 @@ impl RollingSpeedTracker {
         if self.origin.is_none() {
             self.origin = Some(now);
         }
+        if let Some(prev) = self.last_sample {
+            let dt = now.duration_since(prev).as_secs_f64();
+            if dt <= 2.0 {
+                self.active_secs += dt;
+            }
+        }
         self.last_sample = Some(now);
+        self.total_bytes = self.total_bytes.saturating_add(nbytes);
         self.samples.push_back((now, nbytes));
         self.sum_bytes = self.sum_bytes.saturating_add(nbytes);
         self.prune(now);
@@ -457,6 +468,14 @@ impl RollingSpeedTracker {
 
     pub fn peak_bps(&self) -> f64 {
         self.peak_bps
+    }
+
+    pub fn avg_bps(&self) -> f64 {
+        if self.total_bytes == 0 || self.active_secs < 0.25 {
+            0.0
+        } else {
+            self.total_bytes as f64 / self.active_secs.max(1.0)
+        }
     }
 
     pub fn reset_window(&mut self) {

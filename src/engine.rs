@@ -498,6 +498,7 @@ impl DirectExtractEngine {
         data_offset: u64,
         total_size: Option<u64>,
         speed: f64,
+        avg_speed: f64,
         peak_speed: f64,
         pieces_done: u64,
         pieces_total: u64,
@@ -526,6 +527,7 @@ impl DirectExtractEngine {
             overall_bytes_done: overall_done,
             overall_bytes_total: total_size,
             speed_bps: speed,
+            avg_speed_bps: avg_speed,
             peak_speed_bps: peak_speed,
             eta_seconds: eta,
             completed_files: state.completed_count,
@@ -964,7 +966,7 @@ impl DirectExtractEngine {
                 let mut g = shared.lock().unwrap();
                 let paused = control.is_paused();
                 let mut ad_speeds = Vec::with_capacity(adapters.len());
-                let (tot_speed, peak_speed) = if paused {
+                let (tot_speed, avg_speed, peak_speed) = if paused {
                     for tr in &mut g.trackers {
                         tr.reset_window();
                     }
@@ -978,7 +980,7 @@ impl DirectExtractEngine {
                             active: !g.dead_adapters.contains(&i),
                         });
                     }
-                    (0.0, g.total_tracker.peak_bps())
+                    (0.0, g.total_tracker.avg_bps(), g.total_tracker.peak_bps())
                 } else {
                     for (i, ad) in adapters.iter().enumerate() {
                         let spd = if g.dead_adapters.contains(&i) {
@@ -995,8 +997,9 @@ impl DirectExtractEngine {
                         });
                     }
                     let tot = g.total_tracker.current_bps();
+                    let avg = g.total_tracker.avg_bps();
                     let pk = g.total_tracker.peak_bps();
-                    (tot, pk)
+                    (tot, avg, pk)
                 };
 
                 let cur_bytes = g
@@ -1019,6 +1022,7 @@ impl DirectExtractEngine {
                     data_offset,
                     total_size,
                     tot_speed,
+                    avg_speed,
                     peak_speed,
                     g.done_count as u64,
                     num_pieces as u64,
@@ -1287,6 +1291,7 @@ impl DirectExtractEngine {
             total_size,
             0.0,
             0.0,
+            0.0,
             0,
             0,
             Vec::new(),
@@ -1510,6 +1515,7 @@ impl DirectExtractEngine {
 
                 if now_elapsed - last_ui_secs >= UI_PROGRESS_INTERVAL_SECS || written == data_size {
                     let speed = speed_tracker.current_bps();
+                    let avg_speed = speed_tracker.avg_bps();
                     let peak_speed = speed_tracker.peak_bps();
                     Self::emit_entry_progress(
                         on_progress,
@@ -1521,6 +1527,7 @@ impl DirectExtractEngine {
                         data_offset,
                         total_size,
                         speed,
+                        avg_speed,
                         peak_speed,
                         0,
                         0,
@@ -1585,6 +1592,7 @@ impl DirectExtractEngine {
             data_size,
             data_offset,
             total_size,
+            0.0,
             0.0,
             0.0,
             0,
@@ -1753,6 +1761,7 @@ impl DirectExtractEngine {
 
                 if now_elapsed - last_ui_secs >= UI_PROGRESS_INTERVAL_SECS || written == data_size {
                     let speed = speed_tracker.current_bps();
+                    let avg_speed = speed_tracker.avg_bps();
                     let peak_speed = speed_tracker.peak_bps();
                     Self::emit_entry_progress(
                         on_progress,
@@ -1764,6 +1773,7 @@ impl DirectExtractEngine {
                         data_offset,
                         total_size,
                         speed,
+                        avg_speed,
                         peak_speed,
                         0,
                         0,
@@ -1817,6 +1827,7 @@ impl DirectExtractEngine {
             data_size,
             data_offset,
             total_size,
+            0.0,
             0.0,
             0.0,
             0,
@@ -1983,6 +1994,7 @@ impl DirectExtractEngine {
                         let elapsed = start_t.elapsed().as_secs_f64();
                         if elapsed - last_ui_secs >= UI_PROGRESS_INTERVAL_SECS || written == pack_size {
                             let speed = speed_tracker.current_bps();
+                            let avg_speed = speed_tracker.avg_bps();
                             let peak_speed = speed_tracker.peak_bps();
                             on_progress(ProgressUpdate {
                                 status: Some(ExtractionStatus::Running),
@@ -1993,6 +2005,7 @@ impl DirectExtractEngine {
                                 overall_bytes_done: written,
                                 overall_bytes_total: total_size,
                                 speed_bps: speed,
+                                avg_speed_bps: avg_speed,
                                 peak_speed_bps: peak_speed,
                                 completed_files: extracted,
                                 total_unpacked_bytes: total_unpacked + written,
