@@ -101,5 +101,6 @@ jobs:
             dist/HL-DirectExtract-Archive-Tool.exe.sha256
             dist/HL-DirectExtract-Archive-Tool-Setup.exe
             dist/HL-DirectExtract-Archive-Tool-Setup.exe.sha256
+            docs/HL-DirectExtract-Tutorial.mp4
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

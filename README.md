@@ -10,6 +10,15 @@
 
 ---
 
+## Video Tutorial
+
+[![Watch 5-Act Tutorial Video](docs/screenshots/tutorial-preview.png)](https://github.com/hansrajlabsofficial/HL-DirectExtract-Archive-Tool/blob/main/docs/HL-DirectExtract-Tutorial.mp4)
+
+> **5-Act Overview (1080p · 40s):** Eliminating the 2× double-space tax → Rust on-the-fly streaming engine → Dual-network binding (`SourceAddressAdapter`) + 8 MiB BLAKE2b verification → Game-safe priority & headless CLI → Instant playability.  
+> [Watch on GitHub](docs/HL-DirectExtract-Tutorial.mp4) · [Direct MP4 Download](https://github.com/hansrajlabsofficial/HL-DirectExtract-Archive-Tool/raw/main/docs/HL-DirectExtract-Tutorial.mp4)
+
+---
+
 ## Screenshots
 
 ### Dashboard & Live Telemetry
