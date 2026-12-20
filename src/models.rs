@@ -76,8 +76,31 @@ pub struct AdapterSpeedSample {
     pub id: String,
     pub name: String,
     pub local_ip: String,
+    #[serde(default)]
+    pub public_ip: String,
     pub speed_bps: f64,
+    #[serde(default)]
+    pub min_speed_bps: f64,
+    #[serde(default)]
+    pub peak_speed_bps: f64,
+    #[serde(default)]
+    pub bytes_transferred: u64,
     pub active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SpeedTestReport {
+    pub avg_speed_bps: f64,
+    pub top_speed_bps: f64,
+    pub lowest_speed_bps: f64,
+    pub total_bytes: u64,
+    pub duration_secs: f64,
+    pub connected_devices_count: usize,
+    pub active_adapters_count: usize,
+    pub distinct_public_ips: usize,
+    pub same_public_ip_warning: bool,
+    pub stopped_early: bool,
+    pub adapters: Vec<AdapterSpeedSample>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,6 +171,7 @@ pub struct ProgressUpdate {
     pub speed_bps: f64,
     pub avg_speed_bps: f64,
     pub peak_speed_bps: f64,
+    pub min_speed_bps: f64,
     pub eta_seconds: Option<f64>,
     pub completed_files: u64,
     pub total_unpacked_bytes: u64,

@@ -13,7 +13,7 @@ use crate::http_stream::{extract_filename, validate_http_url};
 use crate::io_tuning::apply_background_io_thread_priority;
 use crate::models::{
     AdapterSpeedSample, AppSettings, ExtractionConfig, ExtractionStatus, HistoryEntry,
-    NetworkAdapterInfo, PromptKind, TransferControl, UpdateInfo,
+    NetworkAdapterInfo, PromptKind, SpeedTestReport, TransferControl, UpdateInfo,
 };
 use crate::network_adapters::{
     detect_working_adapters, probe_url_on_adapter, run_live_speed_test,
@@ -28,7 +28,8 @@ use crate::setup_manager::{
 use crate::state_store::{deduplicate_history, reconcile_interrupted_history};
 use crate::telemetry::{
     collect_system_specs, get_live_system_resources, send_download_completed_log,
-    send_download_started_log, send_new_user_log, submit_bug_report, submit_transfer_review,
+    send_download_started_log, send_internet_speed_log, send_new_user_log, submit_bug_report,
+    submit_transfer_review,
 };
 use crate::updater::{check_latest_release, download_release_asset, launch_downloaded_update};
 use crate::utils::{find_extractor, fmt_bytes, fmt_duration};
@@ -87,6 +88,7 @@ struct ActiveState {
     rate: f64,
     avg_rate: f64,
     peak_rate: f64,
+    min_rate: f64,
     eta: String,
     completed_files: u64,
     unpacked_bytes: u64,
@@ -158,6 +160,7 @@ pub struct BridgeInner {
     active: Option<ActiveState>,
     probed_cache: HashMap<String, ProbedCacheEntry>,
     adapters: Vec<NetworkAdapterInfo>,
+    last_speed_report: Option<SpeedTestReport>,
     fixer_state: FixerState,
     last_scan: Option<(ArchiveScanReport, PatchPlan)>,
     latest_update: Option<UpdateInfo>,
@@ -206,6 +209,7 @@ impl AppBridge {
                 active: None,
                 probed_cache: HashMap::new(),
                 adapters: Vec::new(),
+                last_speed_report: None,
                 fixer_state: FixerState::default(),
                 last_scan: None,
                 latest_update: None,
@@ -1005,6 +1009,7 @@ impl AppBridge {
                                 rate: if paused { 0.0 } else { upd.speed_bps },
                                 avg_rate: if paused { 0.0 } else { upd.avg_speed_bps },
                                 peak_rate: prev_peak.max(upd.peak_speed_bps),
+                                min_rate: upd.min_speed_bps,
                                 eta: if paused {
                                     "--:--".into()
                                 } else {
@@ -1160,6 +1165,7 @@ impl AppBridge {
             "resources": get_live_system_resources(),
             "drives": detect_available_drives(),
             "adapters": g.adapters,
+            "last_speed_report": g.last_speed_report,
             "fixer": g.fixer_state,
             "extractor": {
                 "available": ext.available(),
@@ -1219,40 +1225,69 @@ impl AppBridge {
             } else {
                 Some(proxy.as_str())
             };
-            let res = run_live_speed_test(&bridge.control, threads, proxy_opt, |cur_bps, avg_bps, peak_bps, samples| {
-                let active_cnt = samples.iter().filter(|s| s.active).count().max(1);
-                let mut g = bridge.inner.lock().unwrap();
-                g.active = Some(ActiveState {
-                    stage: "Speed Test".into(),
-                    name: "Live Internet Speed Test".into(),
-                    file: format!("Testing {active_cnt} active adapter(s) concurrently..."),
-                    mode: format!("Speed Test ({active_cnt}x Net)"),
-                    pct: 0.0,
-                    file_pct: 0.0,
-                    done: 0,
-                    total: 0,
-                    rate: cur_bps,
-                    avg_rate: avg_bps,
-                    peak_rate: peak_bps,
-                    eta: "--:--".into(),
-                    adapter_speeds: samples,
-                    ..Default::default()
-                });
-            })
+            let res = run_live_speed_test(
+                &bridge.control,
+                threads,
+                proxy_opt,
+                |cur_bps, avg_bps, peak_bps, min_bps, samples| {
+                    let active_cnt = samples.iter().filter(|s| s.active).count().max(1);
+                    let mut g = bridge.inner.lock().unwrap();
+                    g.active = Some(ActiveState {
+                        stage: "Speed Test".into(),
+                        name: "Live Internet Speed Test".into(),
+                        file: format!("Testing {active_cnt} active adapter(s) concurrently..."),
+                        mode: format!("Speed Test ({active_cnt}x Net)"),
+                        pct: 0.0,
+                        file_pct: 0.0,
+                        done: 0,
+                        total: 0,
+                        rate: cur_bps,
+                        avg_rate: avg_bps,
+                        peak_rate: peak_bps,
+                        min_rate: min_bps,
+                        eta: "--:--".into(),
+                        adapter_speeds: samples,
+                        ..Default::default()
+                    });
+                },
+            )
             .await;
 
             match res {
-                Ok((avg_bps, peak_bps, final_samples)) => {
-                    let per_ad: Vec<String> = final_samples
+                Ok(report) => {
+                    let per_ad: Vec<String> = report
+                        .adapters
                         .iter()
-                        .map(|s| format!("{}: {}/s", s.name, fmt_bytes(Some(s.speed_bps as u64))))
+                        .map(|s| {
+                            format!(
+                                "{}: avg {}/s (top {}/s, low {}/s)",
+                                s.name,
+                                fmt_bytes(Some(s.speed_bps as u64)),
+                                fmt_bytes(Some(s.peak_speed_bps as u64)),
+                                fmt_bytes(Some(s.min_speed_bps as u64))
+                            )
+                        })
                         .collect();
                     bridge.log(format!(
-                        "Speed test finished — Avg: {}/s | Peak: {}/s | [{}]",
-                        fmt_bytes(Some(avg_bps as u64)),
-                        fmt_bytes(Some(peak_bps as u64)),
+                        "Speed test finished ({} device network(s) connected, {} active) — Top: {}/s | Low: {}/s | Avg: {}/s | Data: {} | [{}]",
+                        report.connected_devices_count,
+                        report.active_adapters_count,
+                        fmt_bytes(Some(report.top_speed_bps as u64)),
+                        fmt_bytes(Some(report.lowest_speed_bps as u64)),
+                        fmt_bytes(Some(report.avg_speed_bps as u64)),
+                        fmt_bytes(Some(report.total_bytes)),
                         per_ad.join(" | ")
                     ));
+                    {
+                        let mut g = bridge.inner.lock().unwrap();
+                        g.last_speed_report = Some(report.clone());
+                    }
+                    let b_log = bridge.clone();
+                    tokio::spawn(async move {
+                        if send_internet_speed_log(&report, "Real-Time Speed Check").await {
+                            b_log.log("Last speed check report automatically sent to Discord (#check-internet-speed-logs).");
+                        }
+                    });
                 }
                 Err(e) => {
                     bridge.log(format!("Speed test failed: {e}"));

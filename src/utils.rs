@@ -388,6 +388,7 @@ pub struct RollingSpeedTracker {
     origin: Option<Instant>,
     last_sample: Option<Instant>,
     peak_bps: f64,
+    min_bps: f64,
     total_bytes: u64,
     active_secs: f64,
 }
@@ -407,6 +408,7 @@ impl RollingSpeedTracker {
             origin: None,
             last_sample: None,
             peak_bps: 0.0,
+            min_bps: 0.0,
             total_bytes: 0,
             active_secs: 0.0,
         }
@@ -460,7 +462,11 @@ impl RollingSpeedTracker {
             .min(self.window_secs)
             .max(1.0);
         let bps = self.sum_bytes as f64 / span;
-        if now.duration_since(origin).as_secs_f64() >= 1.5 && bps > self.peak_bps {
+        let elapsed = now.duration_since(origin).as_secs_f64();
+        if elapsed >= 1.0 && bps > 0.0 && (self.min_bps == 0.0 || bps < self.min_bps) {
+            self.min_bps = bps;
+        }
+        if elapsed >= 1.5 && bps > self.peak_bps {
             self.peak_bps = bps;
         }
         bps
@@ -470,12 +476,24 @@ impl RollingSpeedTracker {
         self.peak_bps
     }
 
+    pub fn min_bps(&self) -> f64 {
+        if self.min_bps > 0.0 {
+            self.min_bps
+        } else {
+            self.avg_bps()
+        }
+    }
+
     pub fn avg_bps(&self) -> f64 {
-        if self.total_bytes == 0 || self.active_secs < 0.25 {
+        if self.total_bytes == 0 || self.active_secs < 0.1 {
             0.0
         } else {
             self.total_bytes as f64 / self.active_secs.max(1.0)
         }
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.total_bytes
     }
 
     pub fn reset_window(&mut self) {

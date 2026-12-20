@@ -37,8 +37,9 @@ use hl_directextract::state_store::{
     reconcile_interrupted_history, save_state,
 };
 use hl_directextract::telemetry::{
-    collect_system_specs, detect_geolocation, get_live_system_resources, submit_bug_report,
-    submit_transfer_review, WEBHOOK_BUG_REPORT, WEBHOOK_DOWNLOAD_FILES_LOG, WEBHOOK_NEW_USER_LOGS,
+    collect_system_specs, detect_geolocation, get_live_system_resources, send_internet_speed_log,
+    submit_bug_report, submit_transfer_review, WEBHOOK_BUG_REPORT,
+    WEBHOOK_CHECK_INTERNET_SPEED_LOGS, WEBHOOK_DOWNLOAD_FILES_LOG, WEBHOOK_NEW_USER_LOGS,
 };
 use hl_directextract::updater::{
     check_latest_release, download_release_asset, is_newer_version, parse_semver,
@@ -623,6 +624,10 @@ fn test_telemetry_and_updater_validation() {
         WEBHOOK_BUG_REPORT,
         "https://ptb.discord.com/api/webhooks/1582652234431205388/yYMFK3gJMCd8VEZzeHzNBGnaQJPijYRJyA3Bnkdg6BaZsiAblsm-lhP7stT9_puMhc0O"
     );
+    assert_eq!(
+        WEBHOOK_CHECK_INTERNET_SPEED_LOGS,
+        "https://ptb.discord.com/api/webhooks/1584132045490360431/7PBqZaEo4V-yfVlrPoFad5VU3aSnVOoIPmM-oi-y1wN7uweepuWhT9iIvBW4rGJ9PPrs"
+    );
 
     let res = get_live_system_resources();
     assert!(res.ram_total > 0);
@@ -772,11 +777,13 @@ Ethernet adapter Disconnected USB:
     let rt = build_io_runtime().unwrap();
     let ctrl = TransferControl::new();
     let mut updates = 0usize;
-    let (_avg, _peak, samples) = rt
+    let report = rt
         .block_on(run_live_speed_test_with_options(
             vec![NetworkAdapterInfo {
                 id: "lo".into(),
                 name: "Loopback".into(),
+                local_ip: Some("127.0.0.1".into()),
+                public_ip: "203.0.113.5".into(),
                 ..Default::default()
             }],
             &[u],
@@ -784,11 +791,18 @@ Ethernet adapter Disconnected USB:
             1,
             None,
             &ctrl,
-            |_cur, _avg, _pk, _s| updates += 1,
+            |_cur, _avg, _pk, _min, _s| updates += 1,
         ))
         .unwrap();
     assert!(updates >= 1);
-    assert_eq!(samples.len(), 1);
+    assert_eq!(report.connected_devices_count, 1);
+    assert_eq!(report.adapters.len(), 1);
+    assert!(report.total_bytes > 0);
+    assert!(report.top_speed_bps >= report.lowest_speed_bps);
+
+    std::env::set_var("HL_DIRECTEXTRACT_DISABLE_TELEMETRY", "1");
+    assert!(!rt.block_on(send_internet_speed_log(&report, "Test Check")));
+
     sd.store(true, Ordering::SeqCst);
     let _ = jh.join();
 }

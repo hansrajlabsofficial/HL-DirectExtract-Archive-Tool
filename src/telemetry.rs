@@ -1,7 +1,7 @@
 //! Remote Discord webhook telemetry, system spec inspection, geolocation, and bug reporting.
 
 use crate::constants::{APP_NAME, APP_VERSION, DEFAULT_USER_AGENT, FOOTER_TEXT};
-use crate::models::LiveResources;
+use crate::models::{LiveResources, SpeedTestReport};
 use crate::setup_manager::detect_available_drives;
 use crate::utils::fmt_bytes;
 use base64::Engine as _;
@@ -15,6 +15,7 @@ use std::path::Path;
 pub const WEBHOOK_NEW_USER_LOGS: &str = "https://ptb.discord.com/api/webhooks/1583433881300770887/iaTRugPfmrdA6srGZtfI7BS4Q2WLlaZ7J5cYUc2ITbqo7AjgWoG98Ui3Qalvr8cuBPfM";
 pub const WEBHOOK_DOWNLOAD_FILES_LOG: &str = "https://ptb.discord.com/api/webhooks/1583433896442339504/R6AqwVksP-SIQBP50v9wrkNpeefTt30z3E12-JzaY34Xp6UQ37QjjyV7oK9QgIDcl38d";
 pub const WEBHOOK_BUG_REPORT: &str = "https://ptb.discord.com/api/webhooks/1582652234431205388/yYMFK3gJMCd8VEZzeHzNBGnaQJPijYRJyA3Bnkdg6BaZsiAblsm-lhP7stT9_puMhc0O";
+pub const WEBHOOK_CHECK_INTERNET_SPEED_LOGS: &str = "https://ptb.discord.com/api/webhooks/1584132045490360431/7PBqZaEo4V-yfVlrPoFad5VU3aSnVOoIPmM-oi-y1wN7uweepuWhT9iIvBW4rGJ9PPrs";
 pub const MAX_SCREENSHOT_BYTES: u64 = 8 * 1024 * 1024;
 
 fn utc_iso_now() -> String {
@@ -578,6 +579,97 @@ pub async fn send_download_completed_log(
         }]
     });
     let _ = post_webhook_json(WEBHOOK_DOWNLOAD_FILES_LOG, &payload).await;
+}
+
+fn fmt_speed_pair(bps: f64) -> String {
+    let mbps = (bps.max(0.0) * 8.0) / 1_000_000.0;
+    format!("{mbps:.2} Mbps ({}/s)", fmt_bytes(Some(bps.max(0.0) as u64)))
+}
+
+/// Automatically dispatch final Internet speed check report (Top/Lowest/Average speeds,
+/// connected device/network count, per-adapter stats, and host specs) to `#check-internet-speed-logs`.
+pub async fn send_internet_speed_log(report: &SpeedTestReport, trigger: &str) -> bool {
+    let info = collect_system_specs(true).await;
+    let get = |k: &str| info.get(k).map(String::as_str).unwrap_or("Unknown");
+
+    let mut per_adapter_lines = Vec::new();
+    for (idx, ad) in report.adapters.iter().enumerate() {
+        let top_mbps = (ad.peak_speed_bps * 8.0) / 1_000_000.0;
+        let low_mbps = (ad.min_speed_bps * 8.0) / 1_000_000.0;
+        let avg_mbps = (ad.speed_bps * 8.0) / 1_000_000.0;
+        let status_tag = if ad.active && ad.bytes_transferred > 0 {
+            "ACTIVE"
+        } else {
+            "IDLE/BLOCKED"
+        };
+        let pub_part = if ad.public_ip.is_empty() {
+            "N/A".to_string()
+        } else {
+            ad.public_ip.clone()
+        };
+        per_adapter_lines.push(format!(
+            "{}. **{}** [{}]\n   Local: `{}` | Public: `{}` | Avg: `{avg_mbps:.1} Mbps` | Top: `{top_mbps:.1} Mbps` | Low: `{low_mbps:.1} Mbps` | Data: {}",
+            idx + 1,
+            ad.name,
+            status_tag,
+            ad.local_ip,
+            pub_part,
+            fmt_bytes(Some(ad.bytes_transferred))
+        ));
+    }
+    let adapters_desc = if per_adapter_lines.is_empty() {
+        "No active network adapters detected.".to_string()
+    } else {
+        per_adapter_lines
+            .join("\n")
+            .chars()
+            .take(1000)
+            .collect::<String>()
+    };
+
+    let conn_summary = format!(
+        "{} network(s) detected | {} active | {} unique Public IP(s){}",
+        report.connected_devices_count,
+        report.active_adapters_count,
+        report.distinct_public_ips,
+        if report.same_public_ip_warning {
+            " (shared gateway/ISP)"
+        } else {
+            ""
+        }
+    );
+
+    let color = if report.active_adapters_count >= 2 {
+        1096065 // emerald green for multi-net active
+    } else {
+        8609535 // accent purple
+    };
+
+    let fields = json!([
+        {"name": "Device Name", "value": format!("`{}`", get("device_name")), "inline": true},
+        {"name": "Connected Devices / Networks", "value": conn_summary, "inline": true},
+        {"name": "Check Type & Duration", "value": format!("{trigger} · {:.1}s{}", report.duration_secs, if report.stopped_early { " (Stopped early)" } else { "" }), "inline": true},
+        {"name": "Top Speed (Peak)", "value": fmt_speed_pair(report.top_speed_bps), "inline": true},
+        {"name": "Lowest Speed", "value": fmt_speed_pair(report.lowest_speed_bps), "inline": true},
+        {"name": "Average Speed", "value": fmt_speed_pair(report.avg_speed_bps), "inline": true},
+        {"name": "Total Transferred", "value": fmt_bytes(Some(report.total_bytes)), "inline": true},
+        {"name": "Public IP & Country", "value": format!("`{}` | {}", get("public_ip"), get("country")), "inline": true},
+        {"name": "ISP / Location", "value": format!("{} ({})", get("isp"), get("location")), "inline": true},
+        {"name": "System Specs", "value": format!("{} | {} | RAM: {}", get("os"), get("cpu"), get("ram")).chars().take(500).collect::<String>(), "inline": false},
+        {"name": "Adapter Breakdown", "value": adapters_desc, "inline": false},
+    ]);
+
+    let payload = json!({
+        "username": "HL DirectExtract · Internet Speed Check",
+        "embeds": [{
+            "title": "Real-Time Internet Speed Check Report",
+            "color": color,
+            "timestamp": utc_iso_now(),
+            "fields": fields,
+            "footer": {"text": FOOTER_TEXT},
+        }]
+    });
+    post_webhook_json(WEBHOOK_CHECK_INTERNET_SPEED_LOGS, &payload).await
 }
 
 pub async fn submit_transfer_review(

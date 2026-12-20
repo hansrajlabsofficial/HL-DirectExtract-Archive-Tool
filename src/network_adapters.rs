@@ -4,7 +4,7 @@
 use crate::constants::THREADS_PER_ADAPTER;
 use crate::http_stream::{build_http_client_for_ip, probe_remote_archive};
 use crate::io_tuning::apply_background_io_thread_priority;
-use crate::models::{AdapterSpeedSample, NetworkAdapterInfo, TransferControl};
+use crate::models::{AdapterSpeedSample, NetworkAdapterInfo, SpeedTestReport, TransferControl};
 use crate::utils::RollingSpeedTracker;
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
@@ -284,15 +284,15 @@ const DEFAULT_SPEEDTEST_URLS: &[&str] = &[
 ];
 
 /// Run a real-time concurrent multi-adapter Internet speed test across all active IPv4
-/// network adapters for `duration_secs` (or until `control.is_cancelled()`).
+/// network adapters for 10s (or until `control.is_cancelled()`).
 pub async fn run_live_speed_test<FProg>(
     control: &TransferControl,
     streams_per_adapter: usize,
     proxy_url: Option<&str>,
     on_progress: FProg,
-) -> Result<(f64, f64, Vec<AdapterSpeedSample>), String>
+) -> Result<SpeedTestReport, String>
 where
-    FProg: FnMut(f64, f64, f64, Vec<AdapterSpeedSample>),
+    FProg: FnMut(f64, f64, f64, f64, Vec<AdapterSpeedSample>),
 {
     let adapters = detect_working_adapters(true).await;
     let urls: Vec<String> = DEFAULT_SPEEDTEST_URLS.iter().map(|s| (*s).to_string()).collect();
@@ -317,9 +317,9 @@ pub async fn run_live_speed_test_with_options<FProg>(
     proxy_url: Option<&str>,
     control: &TransferControl,
     mut on_progress: FProg,
-) -> Result<(f64, f64, Vec<AdapterSpeedSample>), String>
+) -> Result<SpeedTestReport, String>
 where
-    FProg: FnMut(f64, f64, f64, Vec<AdapterSpeedSample>),
+    FProg: FnMut(f64, f64, f64, f64, Vec<AdapterSpeedSample>),
 {
     if adapters.is_empty() || test_urls.is_empty() {
         return Err("No active network adapters or test endpoints available.".into());
@@ -431,15 +431,20 @@ where
             stop_ctrl.request_cancel();
         }
 
-        let (cur_bps, avg_bps, peak_bps, samples) = {
+        let (cur_bps, avg_bps, peak_bps, min_bps, samples) = {
             let mut g = shared.lock().unwrap();
             let mut list = Vec::with_capacity(adapters.len());
             for (i, ad) in adapters.iter().enumerate() {
+                let cur = g.trackers[i].current_bps();
                 list.push(AdapterSpeedSample {
                     id: ad.id.clone(),
                     name: ad.name.clone(),
                     local_ip: ad.local_ip.clone().unwrap_or_else(|| "Default".into()),
-                    speed_bps: g.trackers[i].current_bps(),
+                    public_ip: ad.public_ip.clone(),
+                    speed_bps: cur,
+                    min_speed_bps: g.trackers[i].min_bps(),
+                    peak_speed_bps: g.trackers[i].peak_bps(),
+                    bytes_transferred: g.trackers[i].total_bytes(),
                     active: g.active_flags[i],
                 });
             }
@@ -447,10 +452,11 @@ where
                 g.total_tracker.current_bps(),
                 g.total_tracker.avg_bps(),
                 g.total_tracker.peak_bps(),
+                g.total_tracker.min_bps(),
                 list,
             )
         };
-        on_progress(cur_bps, avg_bps, peak_bps, samples);
+        on_progress(cur_bps, avg_bps, peak_bps, min_bps, samples);
 
         if control.is_cancelled() || timed_out || all_done {
             stop_ctrl.request_cancel();
@@ -465,19 +471,63 @@ where
         }
     }
 
-    let (avg_bps, peak_bps, final_samples) = {
+    let duration_secs = started.elapsed().as_secs_f64();
+    let stopped_early = control.is_cancelled();
+
+    let report = {
         let mut g = shared.lock().unwrap();
         let mut list = Vec::with_capacity(adapters.len());
+        let mut pub_ips = HashSet::new();
+        let mut active_cnt = 0usize;
+
         for (i, ad) in adapters.iter().enumerate() {
+            let cur = g.trackers[i].current_bps();
+            let avg = g.trackers[i].avg_bps().max(cur);
+            let peak = g.trackers[i].peak_bps().max(avg);
+            let min_v = g.trackers[i].min_bps().min(avg);
+            let bytes = g.trackers[i].total_bytes();
+            if g.active_flags[i] && bytes > 0 {
+                active_cnt += 1;
+            }
+            if !ad.public_ip.is_empty()
+                && ad.public_ip != "Default"
+                && ad.public_ip != "Untested"
+                && ad.public_ip != "Route Ready"
+            {
+                pub_ips.insert(ad.public_ip.clone());
+            }
             list.push(AdapterSpeedSample {
                 id: ad.id.clone(),
                 name: ad.name.clone(),
                 local_ip: ad.local_ip.clone().unwrap_or_else(|| "Default".into()),
-                speed_bps: g.trackers[i].avg_bps().max(g.trackers[i].current_bps()),
+                public_ip: ad.public_ip.clone(),
+                speed_bps: avg,
+                min_speed_bps: min_v,
+                peak_speed_bps: peak,
+                bytes_transferred: bytes,
                 active: g.active_flags[i],
             });
         }
-        (g.total_tracker.avg_bps(), g.total_tracker.peak_bps(), list)
+
+        let tot_cur = g.total_tracker.current_bps();
+        let avg_bps = g.total_tracker.avg_bps().max(tot_cur);
+        let top_speed_bps = g.total_tracker.peak_bps().max(avg_bps);
+        let lowest_speed_bps = g.total_tracker.min_bps().min(avg_bps);
+        let total_bytes = g.total_tracker.total_bytes();
+
+        SpeedTestReport {
+            avg_speed_bps: avg_bps,
+            top_speed_bps,
+            lowest_speed_bps,
+            total_bytes,
+            duration_secs,
+            connected_devices_count: adapters.len(),
+            active_adapters_count: active_cnt,
+            distinct_public_ips: pub_ips.len(),
+            same_public_ip_warning: adapters.iter().any(|a| a.same_public_ip_warning),
+            stopped_early,
+            adapters: list,
+        }
     };
-    Ok((avg_bps, peak_bps, final_samples))
+    Ok(report)
 }

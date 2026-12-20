@@ -529,6 +529,7 @@ impl DirectExtractEngine {
             speed_bps: speed,
             avg_speed_bps: avg_speed,
             peak_speed_bps: peak_speed,
+            min_speed_bps: 0.0,
             eta_seconds: eta,
             completed_files: state.completed_count,
             total_unpacked_bytes: state.total_unpacked_bytes,
@@ -976,7 +977,11 @@ impl DirectExtractEngine {
                             id: ad.info.id.clone(),
                             name: ad.info.name.clone(),
                             local_ip: ad.info.local_ip.clone().unwrap_or_else(|| "Default".into()),
+                            public_ip: ad.info.public_ip.clone(),
                             speed_bps: 0.0,
+                            min_speed_bps: g.trackers[i].min_bps(),
+                            peak_speed_bps: g.trackers[i].peak_bps(),
+                            bytes_transferred: g.trackers[i].total_bytes(),
                             active: !g.dead_adapters.contains(&i),
                         });
                     }
@@ -992,7 +997,11 @@ impl DirectExtractEngine {
                             id: ad.info.id.clone(),
                             name: ad.info.name.clone(),
                             local_ip: ad.info.local_ip.clone().unwrap_or_else(|| "Default".into()),
+                            public_ip: ad.info.public_ip.clone(),
                             speed_bps: spd,
+                            min_speed_bps: g.trackers[i].min_bps(),
+                            peak_speed_bps: g.trackers[i].peak_bps(),
+                            bytes_transferred: g.trackers[i].total_bytes(),
                             active: !g.dead_adapters.contains(&i),
                         });
                     }
@@ -2007,6 +2016,7 @@ impl DirectExtractEngine {
                                 speed_bps: speed,
                                 avg_speed_bps: avg_speed,
                                 peak_speed_bps: peak_speed,
+                                min_speed_bps: 0.0,
                                 completed_files: extracted,
                                 total_unpacked_bytes: total_unpacked + written,
                                 archive_format: Some("rar4".into()),

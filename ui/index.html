@@ -607,7 +607,7 @@ dialog p { line-height: 1.65; white-space: pre-line; color: var(--text-muted); m
     <div class="mn-stats">
       <div class="mn-cap">TOTAL SPEED</div>
       <div class="mn-hero"><span id="mnTotalNum">0</span><small id="mnTotalUnit"> Mbps</small></div>
-      <div class="mn-substats" id="mnSubstats">AVG 0 Mbps · PEAK 0 Mbps</div>
+      <div class="mn-substats" id="mnSubstats">AVG 0 Mbps · TOP 0 Mbps · LOW 0 Mbps</div>
       <div class="mn-mult" id="mnMultBadge">READY · MULTI-NET</div>
       <div><button type="button" id="speedTestBtn" class="mn-btn">Check Internet Speed</button></div>
     </div>
@@ -920,7 +920,7 @@ function niceMbpsCeil(peak) {
   return Math.ceil(peak / 1000) * 1000;
 }
 
-function renderMultiNetCombiner(activeState, snapAdapters, isRunning, isPaused) {
+function renderMultiNetCombiner(activeState, snapAdapters, isRunning, isPaused, lastSpeedReport) {
   const liveSamples = (isRunning && !isPaused && activeState.adapter_speeds && activeState.adapter_speeds.length)
     ? activeState.adapter_speeds
     : null;
@@ -928,6 +928,8 @@ function renderMultiNetCombiner(activeState, snapAdapters, isRunning, isPaused) 
   let adaptersView;
   if (liveSamples) {
     adaptersView = liveSamples;
+  } else if (!isRunning && lastSpeedReport && lastSpeedReport.adapters && lastSpeedReport.adapters.length) {
+    adaptersView = lastSpeedReport.adapters;
   } else if (snapAdapters && snapAdapters.length) {
     const fallbackRate = (isRunning && !isPaused) ? (activeState.rate || 0) : 0;
     adaptersView = snapAdapters.map((a, idx) => ({
@@ -984,12 +986,15 @@ function renderMultiNetCombiner(activeState, snapAdapters, isRunning, isPaused) 
   flowSvg.innerHTML = flowPaths;
 
   // Center readout
-  const totalRateBps = (isRunning && !isPaused) ? (activeState.rate || 0) : 0;
+  const totalRateBps = (isRunning && !isPaused)
+    ? (activeState.rate || 0)
+    : ((lastSpeedReport && lastSpeedReport.avg_speed_bps) || 0);
   const totalMbps = bpsToMbps(totalRateBps);
-  const avgMbps = bpsToMbps(isPaused ? 0 : (activeState.avg_rate || 0));
-  const peakMbps = bpsToMbps(activeState.peak_rate || 0);
+  const avgMbps = bpsToMbps(isPaused ? 0 : (isRunning ? (activeState.avg_rate || 0) : ((lastSpeedReport && lastSpeedReport.avg_speed_bps) || 0)));
+  const peakMbps = bpsToMbps(isRunning ? (activeState.peak_rate || 0) : ((lastSpeedReport && lastSpeedReport.top_speed_bps) || 0));
+  const lowMbps = bpsToMbps(isPaused ? 0 : (isRunning ? (activeState.min_rate || 0) : ((lastSpeedReport && lastSpeedReport.lowest_speed_bps) || 0)));
   $('mnTotalNum').textContent = fmtMbpsValue(totalMbps);
-  $('mnSubstats').textContent = `AVG ${fmtMbpsValue(avgMbps)} Mbps · PEAK ${fmtMbpsValue(peakMbps)} Mbps`;
+  $('mnSubstats').textContent = `AVG ${fmtMbpsValue(avgMbps)} · TOP ${fmtMbpsValue(peakMbps)} · LOW ${fmtMbpsValue(lowMbps)} Mbps`;
 
   let maxIdx = 0;
   let maxSingleBps = 0;
@@ -1006,8 +1011,10 @@ function renderMultiNetCombiner(activeState, snapAdapters, isRunning, isPaused) 
     $('mnMultBadge').textContent = `${ratio}× ${topNm} ALONE`;
   } else if (isRunning && !isPaused && totalRateBps > 0) {
     $('mnMultBadge').textContent = `${shown.length} NETWORK(S) BOUND`;
+  } else if (!isRunning && lastSpeedReport) {
+    $('mnMultBadge').textContent = `LAST CHECK · ${lastSpeedReport.connected_devices_count || shown.length} CONNECTED (${lastSpeedReport.active_adapters_count || activeCount} ACTIVE)`;
   } else {
-    $('mnMultBadge').textContent = `${shown.length} ADAPTER(S) READY`;
+    $('mnMultBadge').textContent = `${shown.length} CONNECTED ADAPTER(S)`;
   }
 
   // Right stacked 60s chart
@@ -1378,7 +1385,7 @@ async function poll() {
     }
     $('queueMetric').textContent = `Queued: ${snap.queued || 0}`;
 
-    renderMultiNetCombiner(a, snap.adapters || detectedAdapters, on, !!snap.paused);
+    renderMultiNetCombiner(a, snap.adapters || detectedAdapters, on, !!snap.paused, snap.last_speed_report || null);
     const isSpeedTest = on && a.stage === 'Speed Test';
     const stBtn = $('speedTestBtn');
     stBtn.textContent = isSpeedTest ? 'Stop Speed Test' : 'Check Internet Speed';
