@@ -440,3 +440,65 @@ pub fn reconcile_interrupted_history(history: &mut [HistoryEntry]) -> usize {
     let _ = seen_urls;
     reconciled
 }
+
+/// Remove duplicate history entries sharing the same `archive_id` or `url` (or `name|time`),
+/// preserving the newest entry and merging useful metadata such as `temp_dir`/`archive_id`.
+pub fn deduplicate_history(history: &mut Vec<HistoryEntry>) -> usize {
+    let original_len = history.len();
+    let mut kept: Vec<HistoryEntry> = Vec::with_capacity(original_len);
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut seen_urls: HashSet<String> = HashSet::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+
+    for entry in history.drain(..) {
+        let aid = entry.archive_id.trim().to_ascii_lowercase();
+        let url_k = entry.url.trim().to_ascii_lowercase();
+        let fallback_k = format!(
+            "{}|{}|{}",
+            entry.name.trim().to_ascii_lowercase(),
+            entry.out_dir.trim().to_ascii_lowercase(),
+            entry.time.trim().to_ascii_lowercase()
+        );
+
+        let dup_idx = kept.iter().position(|k| {
+            (!aid.is_empty() && k.archive_id.trim().eq_ignore_ascii_case(&aid))
+                || (!url_k.is_empty() && k.url.trim().eq_ignore_ascii_case(&url_k))
+                || (!aid.is_empty() && seen_ids.contains(&aid))
+                || (!url_k.is_empty() && seen_urls.contains(&url_k))
+                || (url_k.is_empty() && aid.is_empty() && seen_keys.contains(&fallback_k))
+        });
+
+        if let Some(pos) = dup_idx {
+            // Preserve helpful metadata if missing on the newer kept row
+            let existing = &mut kept[pos];
+            if existing.archive_id.is_empty() && !entry.archive_id.is_empty() {
+                existing.archive_id = entry.archive_id;
+            }
+            if existing.temp_dir.is_empty() && !entry.temp_dir.is_empty() {
+                existing.temp_dir = entry.temp_dir;
+            }
+            if existing.files == 0 && entry.files > 0 {
+                existing.files = entry.files;
+            }
+            if existing.size == 0 && entry.size > 0 {
+                existing.size = entry.size;
+            }
+            if existing.peak_temp == 0 && entry.peak_temp > 0 {
+                existing.peak_temp = entry.peak_temp;
+            }
+            continue;
+        }
+
+        if !aid.is_empty() {
+            seen_ids.insert(aid);
+        }
+        if !url_k.is_empty() {
+            seen_urls.insert(url_k);
+        }
+        seen_keys.insert(fallback_k);
+        kept.push(entry);
+    }
+
+    *history = kept;
+    original_len.saturating_sub(history.len())
+}

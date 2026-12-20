@@ -17,7 +17,7 @@ use hl_directextract::http_stream::{
 };
 use hl_directextract::io_tuning::{build_io_runtime, ChunkBufferPool};
 use hl_directextract::models::{
-    ExtractionConfig, ExtractionStatus, NetworkAdapterInfo, PendingEntry, PromptKind,
+    ExtractionConfig, ExtractionStatus, HistoryEntry, NetworkAdapterInfo, PendingEntry, PromptKind,
     TransferControl,
 };
 use hl_directextract::network_adapters::parse_ipconfig_adapters;
@@ -31,7 +31,7 @@ use hl_directextract::setup_manager::{
     save_settings, shortcuts_status,
 };
 use hl_directextract::state_store::{
-    allocate_unique_temp_dir, derive_game_or_file_slug, load_state, new_state,
+    allocate_unique_temp_dir, deduplicate_history, derive_game_or_file_slug, load_state, new_state,
     reconcile_interrupted_history, save_state,
 };
 use hl_directextract::telemetry::{
@@ -270,6 +270,7 @@ fn test_attribution_footer_and_embedded_ui_compliance() {
     assert_eq!(dialog_footers, 7);
     assert!(EMBEDDED_UI_HTML.contains("resume-btn"));
     assert!(EMBEDDED_UI_HTML.contains("resume_history_item"));
+    assert!(!EMBEDDED_UI_HTML.contains("id=\"drivesStrip\""));
     for id in [
         "bugForm",
         "bugName",
@@ -959,4 +960,69 @@ fn test_archive_fixer_scan_and_in_place_byte_patch() {
 
     shutdown.store(true, Ordering::SeqCst);
     let _ = sh.join();
+}
+
+#[test]
+fn test_history_deduplication_collapses_duplicate_entries() {
+    let mut history = vec![
+        HistoryEntry {
+            id: "job2".into(),
+            name: "Call.of.Duty.rar".into(),
+            url: "https://example.com/cod.rar".into(),
+            size: 0,
+            peak_temp: 0,
+            files: 0,
+            status: "Paused".into(),
+            time: "2026-12-19 21:39".into(),
+            duration: String::new(),
+            detail: String::new(),
+            out_dir: "D:\\Games".into(),
+            state_dir: "E:\\Temp".into(),
+            temp_dir: String::new(),
+            archive_id: "abc123".into(),
+            custom_extractor_path: String::new(),
+        },
+        HistoryEntry {
+            id: "job1".into(),
+            name: "Call.of.Duty.rar".into(),
+            url: "https://example.com/cod.rar".into(),
+            size: 1024,
+            peak_temp: 512,
+            files: 3,
+            status: "Paused".into(),
+            time: "2026-12-19 21:38".into(),
+            duration: String::new(),
+            detail: String::new(),
+            out_dir: "D:\\Games".into(),
+            state_dir: "E:\\Temp".into(),
+            temp_dir: "E:\\Temp\\Call_of_Duty".into(),
+            archive_id: "abc123".into(),
+            custom_extractor_path: String::new(),
+        },
+        HistoryEntry {
+            id: "job3".into(),
+            name: "OtherGame.rar".into(),
+            url: "https://example.com/other.rar".into(),
+            size: 2048,
+            peak_temp: 0,
+            files: 5,
+            status: "Completed".into(),
+            time: "2026-12-19 20:00".into(),
+            duration: "10s".into(),
+            detail: String::new(),
+            out_dir: "D:\\Games".into(),
+            state_dir: "E:\\Temp".into(),
+            temp_dir: String::new(),
+            archive_id: "def456".into(),
+            custom_extractor_path: String::new(),
+        },
+    ];
+
+    let removed = deduplicate_history(&mut history);
+    assert_eq!(removed, 1);
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].id, "job2");
+    assert_eq!(history[0].temp_dir, "E:\\Temp\\Call_of_Duty");
+    assert_eq!(history[0].files, 3);
+    assert_eq!(history[1].id, "job3");
 }

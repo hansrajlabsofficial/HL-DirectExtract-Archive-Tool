@@ -23,7 +23,7 @@ use crate::setup_manager::{
     remove_start_menu_shortcuts, save_history, save_settings, set_windows_startup,
     shortcuts_status, suggested_path_for_drive,
 };
-use crate::state_store::reconcile_interrupted_history;
+use crate::state_store::{deduplicate_history, reconcile_interrupted_history};
 use crate::telemetry::{
     collect_system_specs, get_live_system_resources, send_download_completed_log,
     send_download_started_log, send_new_user_log, submit_bug_report, submit_transfer_review,
@@ -181,9 +181,12 @@ impl AppBridge {
         }
         let mut history = load_history(None);
         let recovered = reconcile_interrupted_history(&mut history);
+        let deduped = deduplicate_history(&mut history);
         let mut logs = VecDeque::with_capacity(256);
-        if recovered > 0 {
+        if recovered > 0 || deduped > 0 {
             let _ = save_history(&history, None);
+        }
+        if recovered > 0 {
             let ts = Local::now().format("%H:%M:%S");
             logs.push_back(format!(
                 "[{ts}] Recovered {recovered} interrupted transfer(s) from crash checkpoint."
@@ -285,13 +288,17 @@ impl AppBridge {
 
     fn upsert_history(&self, job_id: &str, entry: HistoryEntry) {
         let mut g = self.inner.lock().unwrap();
-        if let Some(pos) = g.history.iter().position(|h| h.id == job_id) {
-            g.history[pos] = entry;
-        } else {
-            g.history.insert(0, entry);
-            if g.history.len() > 100 {
-                g.history.truncate(100);
-            }
+        let aid = entry.archive_id.trim().to_ascii_lowercase();
+        let url_k = entry.url.trim().to_ascii_lowercase();
+        g.history.retain(|h| {
+            h.id != job_id
+                && (aid.is_empty() || !h.archive_id.trim().eq_ignore_ascii_case(&aid))
+                && (url_k.is_empty() || !h.url.trim().eq_ignore_ascii_case(&url_k))
+        });
+        g.history.insert(0, entry);
+        deduplicate_history(&mut g.history);
+        if g.history.len() > 100 {
+            g.history.truncate(100);
         }
         let _ = save_history(&g.history, None);
     }
@@ -796,7 +803,13 @@ impl AppBridge {
             .unwrap_or_else(|| saved.threads_per_adapter.clamp(1, 16));
 
         let started_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-        let job_id = Uuid::new_v4().simple().to_string()[..12].to_string();
+        let job_id = data
+            .get("reuse_job_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| Uuid::new_v4().simple().to_string()[..12].to_string());
         let cached = {
             let g = self.inner.lock().unwrap();
             g.probed_cache.get(&url).cloned()
@@ -1542,6 +1555,7 @@ impl AppBridge {
 
         let mut payload = serde_json::to_value(&settings_snapshot).map_err(|e| e.to_string())?;
         payload["url"] = Value::String(url.clone());
+        payload["reuse_job_id"] = Value::String(target.id.clone());
         if !target.out_dir.is_empty() {
             payload["default_out_dir"] = Value::String(target.out_dir.clone());
         }

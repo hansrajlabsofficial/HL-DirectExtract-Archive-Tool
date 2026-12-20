@@ -218,20 +218,6 @@ input::placeholder { color: var(--text-muted); opacity: 0.7; }
   border-radius: 6px;
   margin-left: auto;
 }
-.drives-strip {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 12px;
-}
-.drive-pill {
-  font-size: 11.5px;
-  padding: 4px 10px;
-  border-radius: 8px;
-  background: var(--surface-alt);
-  border: 1px solid var(--border);
-  color: var(--text-muted);
-}
 .probe-box {
   margin-top: 12px;
   padding: 10px 12px;
@@ -464,7 +450,10 @@ dialog p { line-height: 1.65; white-space: pre-line; color: var(--text-muted); m
 
       <div class="disks">
         <div>
-          <label for="destInput">Download / Output Folder <select id="destDriveSel" class="drive-sel" title="Select detected drive"></select></label>
+          <div class="row" style="margin:14px 0 6px">
+            <label for="destInput" style="margin:0">Extract To</label>
+            <select id="destDriveSel" class="drive-sel push" title="Select output drive"></select>
+          </div>
           <div class="field">
             <input type="text" required id="destInput">
             <button type="button" id="browseDestBtn" title="Browse folder">Browse</button>
@@ -474,7 +463,10 @@ dialog p { line-height: 1.65; white-space: pre-line; color: var(--text-muted); m
           <div class="capacity" id="destFree">Detecting drives...</div>
         </div>
         <div>
-          <label for="tempInput">Resume / Temp Folder <select id="tempDriveSel" class="drive-sel" title="Select detected drive"></select></label>
+          <div class="row" style="margin:14px 0 6px">
+            <label for="tempInput" style="margin:0">Temp / Resume</label>
+            <select id="tempDriveSel" class="drive-sel push" title="Select temp drive"></select>
+          </div>
           <div class="field">
             <input type="text" required id="tempInput">
             <button type="button" id="browseTempBtn" title="Browse folder">Browse</button>
@@ -484,7 +476,6 @@ dialog p { line-height: 1.65; white-space: pre-line; color: var(--text-muted); m
           <div class="capacity" id="tempFree">Detecting drives...</div>
         </div>
       </div>
-      <div class="drives-strip" id="drivesStrip"></div>
 
       <details>
         <summary>Advanced Options · Dual-Network, Extractor &amp; HTTP Headers</summary>
@@ -996,8 +987,7 @@ async function refreshSpaces() {
         const usedPct = Math.min(100, Math.max(0, 100 * (1 - v.free / v.total)));
         bar.style.width = usedPct.toFixed(1) + '%';
         bar.style.backgroundColor = v.free < 1024 ** 3 ? '#e34f69' : '';
-        const drv = v.drive ? `${v.drive} · ` : '';
-        lbl.textContent = `${drv}${fmtBytes(v.free)} free of ${fmtBytes(v.total)}`;
+        lbl.textContent = `${fmtBytes(v.free)} free of ${fmtBytes(v.total)}`;
       } else {
         bar.style.width = '0%';
         lbl.textContent = 'Drive unavailable';
@@ -1021,7 +1011,15 @@ function renderHistory(items) {
   const filter = $('statusFilter').value;
   const tbody = $('historyRows');
   tbody.innerHTML = '';
-  const filtered = (items || []).filter((it) => filter === 'All' || it.status === filter);
+  const seen = new Set();
+  const deduped = [];
+  for (const it of items || []) {
+    const key = ((it.archive_id || '').trim() || (it.url || '').trim() || `${it.name || ''}|${it.time || ''}`).toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(it);
+  }
+  const filtered = deduped.filter((it) => filter === 'All' || it.status === filter);
   if (!filtered.length) {
     const tr = document.createElement('tr');
     tr.innerHTML = '<td colspan="5" style="text-align:center;padding:24px">No extractions recorded yet.</td>';
@@ -1108,7 +1106,7 @@ async function poll() {
 
     $('archiveName').textContent = a.name || 'No active transfers';
     $('transferState').textContent = snap.paused ? 'Paused' : (a.stage || 'Ready');
-    $('entryName').textContent = a.file ? `${a.file}` : (on ? 'Preparing stream...' : 'Idle');
+    $('entryName').textContent = a.file ? `${a.file}` : (on ? 'Preparing stream...' : 'Paste a link and click Stream & Extract');
     const pcsText = a.pieces_total > 0 ? ` | Pieces: ${a.pieces_done || 0}/${a.pieces_total}` : '';
     $('entryMode').textContent = a.mode ? `Mode: ${a.mode} | Files: ${a.completed_files || 0}${pcsText}` : '';
 
@@ -1206,16 +1204,6 @@ async function poll() {
 
 function populateDriveSelectors(drives) {
   const list = drives || [];
-  const strip = $('drivesStrip');
-  strip.innerHTML = '';
-  for (const d of list) {
-    const pill = document.createElement('span');
-    pill.className = 'drive-pill';
-    const roleTag = d.is_system ? 'System' : (d.is_fixed ? 'Data' : 'Removable');
-    pill.textContent = `${d.drive} (${roleTag}) · ${d.free_fmt} free / ${d.total_fmt} (${d.used_pct}% used)`;
-    strip.appendChild(pill);
-  }
-
   for (const [selId, inputId] of [['destDriveSel', 'destInput'], ['tempDriveSel', 'tempInput']]) {
     const sel = $(selId);
     const curVal = $(inputId).value.trim().toUpperCase();
@@ -1224,9 +1212,10 @@ function populateDriveSelectors(drives) {
     if (prevKey !== nextKey) {
       sel.innerHTML = '';
       for (const d of list) {
+        const roleTag = d.is_system ? 'System' : (d.is_fixed ? 'Data' : 'USB');
         const opt = document.createElement('option');
         opt.value = d.root;
-        opt.textContent = `${d.drive} (${d.free_fmt} free)`;
+        opt.textContent = `${d.drive} (${roleTag})`;
         sel.appendChild(opt);
       }
       sel.dataset.drivesKey = nextKey;
