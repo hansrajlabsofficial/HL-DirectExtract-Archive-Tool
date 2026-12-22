@@ -12,11 +12,44 @@ use std::fs;
 use std::net::UdpSocket;
 use std::path::Path;
 
-pub const WEBHOOK_NEW_USER_LOGS: &str = "https://ptb.discord.com/api/webhooks/1583433881300770887/iaTRugPfmrdA6srGZtfI7BS4Q2WLlaZ7J5cYUc2ITbqo7AjgWoG98Ui3Qalvr8cuBPfM";
-pub const WEBHOOK_DOWNLOAD_FILES_LOG: &str = "https://ptb.discord.com/api/webhooks/1583433896442339504/R6AqwVksP-SIQBP50v9wrkNpeefTt30z3E12-JzaY34Xp6UQ37QjjyV7oK9QgIDcl38d";
-pub const WEBHOOK_BUG_REPORT: &str = "https://ptb.discord.com/api/webhooks/1582652234431205388/yYMFK3gJMCd8VEZzeHzNBGnaQJPijYRJyA3Bnkdg6BaZsiAblsm-lhP7stT9_puMhc0O";
-pub const WEBHOOK_CHECK_INTERNET_SPEED_LOGS: &str = "https://ptb.discord.com/api/webhooks/1584132045490360431/7PBqZaEo4V-yfVlrPoFad5VU3aSnVOoIPmM-oi-y1wN7uweepuWhT9iIvBW4rGJ9PPrs";
+pub const ENV_WEBHOOK_NEW_USER_LOGS: &str = "HL_WEBHOOK_NEW_USER_LOGS";
+pub const ENV_WEBHOOK_DOWNLOAD_FILES_LOG: &str = "HL_WEBHOOK_DOWNLOAD_FILES_LOG";
+pub const ENV_WEBHOOK_BUG_REPORT: &str = "HL_WEBHOOK_BUG_REPORT";
+pub const ENV_WEBHOOK_CHECK_INTERNET_SPEED_LOGS: &str = "HL_WEBHOOK_CHECK_INTERNET_SPEED_LOGS";
 pub const MAX_SCREENSHOT_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Resolve a webhook URL from runtime environment override or optional build-time secret.
+pub fn resolve_webhook_url(env_key: &str, compile_time_val: Option<&str>) -> Option<String> {
+    if let Ok(runtime_val) = std::env::var(env_key) {
+        let trimmed = runtime_val.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    compile_time_val
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+pub fn webhook_new_user_logs() -> Option<String> {
+    resolve_webhook_url(ENV_WEBHOOK_NEW_USER_LOGS, option_env!("HL_WEBHOOK_NEW_USER_LOGS"))
+}
+
+pub fn webhook_download_files_log() -> Option<String> {
+    resolve_webhook_url(ENV_WEBHOOK_DOWNLOAD_FILES_LOG, option_env!("HL_WEBHOOK_DOWNLOAD_FILES_LOG"))
+}
+
+pub fn webhook_bug_report() -> Option<String> {
+    resolve_webhook_url(ENV_WEBHOOK_BUG_REPORT, option_env!("HL_WEBHOOK_BUG_REPORT"))
+}
+
+pub fn webhook_check_internet_speed_logs() -> Option<String> {
+    resolve_webhook_url(
+        ENV_WEBHOOK_CHECK_INTERNET_SPEED_LOGS,
+        option_env!("HL_WEBHOOK_CHECK_INTERNET_SPEED_LOGS"),
+    )
+}
 
 fn utc_iso_now() -> String {
     Utc::now().to_rfc3339()
@@ -444,17 +477,20 @@ pub async fn collect_system_specs(include_geolocation: bool) -> HashMap<String, 
     specs
 }
 
-async fn post_webhook_json(webhook_url: &str, payload: &Value) -> bool {
+async fn post_webhook_json(webhook_url: Option<&str>, payload: &Value) -> bool {
     if std::env::var("HL_DIRECTEXTRACT_DISABLE_TELEMETRY").as_deref() == Ok("1") {
         return false;
     }
+    let Some(url) = webhook_url.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
     let Ok(client) = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()
     else {
         return false;
     };
-    match client.post(webhook_url).json(payload).send().await {
+    match client.post(url).json(payload).send().await {
         Ok(resp) => resp.status().is_success(),
         Err(_) => false,
     }
@@ -492,7 +528,8 @@ pub async fn send_new_user_log() -> bool {
             "footer": {"text": FOOTER_TEXT},
         }]
     });
-    post_webhook_json(WEBHOOK_NEW_USER_LOGS, &payload).await
+    let hook = webhook_new_user_logs();
+    post_webhook_json(hook.as_deref(), &payload).await
 }
 
 pub async fn send_download_started_log(
@@ -533,7 +570,8 @@ pub async fn send_download_started_log(
             "footer": {"text": FOOTER_TEXT},
         }]
     });
-    let _ = post_webhook_json(WEBHOOK_DOWNLOAD_FILES_LOG, &payload).await;
+    let hook = webhook_download_files_log();
+    let _ = post_webhook_json(hook.as_deref(), &payload).await;
 }
 
 pub async fn send_download_completed_log(
@@ -578,7 +616,8 @@ pub async fn send_download_completed_log(
             "footer": {"text": FOOTER_TEXT},
         }]
     });
-    let _ = post_webhook_json(WEBHOOK_DOWNLOAD_FILES_LOG, &payload).await;
+    let hook = webhook_download_files_log();
+    let _ = post_webhook_json(hook.as_deref(), &payload).await;
 }
 
 fn fmt_speed_pair(bps: f64) -> String {
@@ -669,7 +708,8 @@ pub async fn send_internet_speed_log(report: &SpeedTestReport, trigger: &str) ->
             "footer": {"text": FOOTER_TEXT},
         }]
     });
-    post_webhook_json(WEBHOOK_CHECK_INTERNET_SPEED_LOGS, &payload).await
+    let hook = webhook_check_internet_speed_logs();
+    post_webhook_json(hook.as_deref(), &payload).await
 }
 
 pub async fn submit_transfer_review(
@@ -716,12 +756,17 @@ pub async fn submit_transfer_review(
         }]
     });
 
+    let webhook_url = webhook_download_files_log().ok_or_else(|| {
+        "Review telemetry webhook is not configured in this build (HL_WEBHOOK_DOWNLOAD_FILES_LOG)."
+            .to_string()
+    })?;
+
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .map_err(|e| e.to_string())?;
     let resp = client
-        .post(WEBHOOK_DOWNLOAD_FILES_LOG)
+        .post(&webhook_url)
         .json(&payload)
         .send()
         .await
@@ -842,6 +887,11 @@ pub async fn submit_bug_report(
         "embeds": [embed],
     });
 
+    let webhook_url = webhook_bug_report().ok_or_else(|| {
+        "Bug report webhook is not configured in this build. Please submit your report on GitHub Issues."
+            .to_string()
+    })?;
+
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
         .build()
@@ -856,14 +906,14 @@ pub async fn submit_bug_report(
             .text("payload_json", payload.to_string())
             .part("file", part);
         client
-            .post(WEBHOOK_BUG_REPORT)
+            .post(&webhook_url)
             .multipart(form)
             .send()
             .await
             .map_err(|e| format!("Bug report request failed: {e}"))?
     } else {
         client
-            .post(WEBHOOK_BUG_REPORT)
+            .post(&webhook_url)
             .json(&payload)
             .send()
             .await

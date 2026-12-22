@@ -28,9 +28,19 @@ jobs:
 
       - name: Run Rust test suite before packaging
         run: cargo test --verbose
+        env:
+          HL_WEBHOOK_NEW_USER_LOGS: ${{ secrets.HL_WEBHOOK_NEW_USER_LOGS }}
+          HL_WEBHOOK_DOWNLOAD_FILES_LOG: ${{ secrets.HL_WEBHOOK_DOWNLOAD_FILES_LOG }}
+          HL_WEBHOOK_BUG_REPORT: ${{ secrets.HL_WEBHOOK_BUG_REPORT }}
+          HL_WEBHOOK_CHECK_INTERNET_SPEED_LOGS: ${{ secrets.HL_WEBHOOK_CHECK_INTERNET_SPEED_LOGS }}
 
       - name: Build optimized standalone Windows .exe
         run: cargo build --release --locked
+        env:
+          HL_WEBHOOK_NEW_USER_LOGS: ${{ secrets.HL_WEBHOOK_NEW_USER_LOGS }}
+          HL_WEBHOOK_DOWNLOAD_FILES_LOG: ${{ secrets.HL_WEBHOOK_DOWNLOAD_FILES_LOG }}
+          HL_WEBHOOK_BUG_REPORT: ${{ secrets.HL_WEBHOOK_BUG_REPORT }}
+          HL_WEBHOOK_CHECK_INTERNET_SPEED_LOGS: ${{ secrets.HL_WEBHOOK_CHECK_INTERNET_SPEED_LOGS }}
 
       - name: Stage binary into dist/ and verify CLI metadata
         shell: pwsh

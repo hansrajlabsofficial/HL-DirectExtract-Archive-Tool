@@ -1,6 +1,35 @@
 fn main() {
     println!("cargo:rerun-if-changed=assets/icon.ico");
     println!("cargo:rerun-if-changed=ui/index.html");
+    println!("cargo:rerun-if-changed=.env");
+
+    const WEBHOOK_KEYS: [&str; 4] = [
+        "HL_WEBHOOK_NEW_USER_LOGS",
+        "HL_WEBHOOK_DOWNLOAD_FILES_LOG",
+        "HL_WEBHOOK_BUG_REPORT",
+        "HL_WEBHOOK_CHECK_INTERNET_SPEED_LOGS",
+    ];
+
+    for key in WEBHOOK_KEYS {
+        println!("cargo:rerun-if-env-changed={key}");
+    }
+
+    // Load optional local untracked .env file for local release builds without hardcoding secrets
+    if let Ok(dotenv) = std::fs::read_to_string(".env") {
+        for raw_line in dotenv.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=') {
+                let key = k.trim();
+                let val = v.trim().trim_matches('"').trim_matches('\'');
+                if WEBHOOK_KEYS.contains(&key) && !val.is_empty() && std::env::var(key).is_err() {
+                    println!("cargo:rustc-env={key}={val}");
+                }
+            }
+        }
+    }
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let mut res = winresource::WindowsResource::new();

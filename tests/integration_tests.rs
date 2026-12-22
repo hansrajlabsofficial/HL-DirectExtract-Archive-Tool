@@ -37,9 +37,10 @@ use hl_directextract::state_store::{
     reconcile_interrupted_history, save_state,
 };
 use hl_directextract::telemetry::{
-    collect_system_specs, detect_geolocation, get_live_system_resources, send_internet_speed_log,
-    submit_bug_report, submit_transfer_review, WEBHOOK_BUG_REPORT,
-    WEBHOOK_CHECK_INTERNET_SPEED_LOGS, WEBHOOK_DOWNLOAD_FILES_LOG, WEBHOOK_NEW_USER_LOGS,
+    collect_system_specs, detect_geolocation, get_live_system_resources, resolve_webhook_url,
+    send_internet_speed_log, submit_bug_report, submit_transfer_review, ENV_WEBHOOK_BUG_REPORT,
+    ENV_WEBHOOK_CHECK_INTERNET_SPEED_LOGS, ENV_WEBHOOK_DOWNLOAD_FILES_LOG,
+    ENV_WEBHOOK_NEW_USER_LOGS,
 };
 use hl_directextract::updater::{
     check_latest_release, download_release_asset, is_newer_version, parse_semver,
@@ -612,21 +613,21 @@ fn test_setup_drives_first_launch_links_and_shortcuts() {
 
 #[test]
 fn test_telemetry_and_updater_validation() {
+    assert_eq!(ENV_WEBHOOK_NEW_USER_LOGS, "HL_WEBHOOK_NEW_USER_LOGS");
+    assert_eq!(ENV_WEBHOOK_DOWNLOAD_FILES_LOG, "HL_WEBHOOK_DOWNLOAD_FILES_LOG");
+    assert_eq!(ENV_WEBHOOK_BUG_REPORT, "HL_WEBHOOK_BUG_REPORT");
     assert_eq!(
-        WEBHOOK_NEW_USER_LOGS,
-        "https://ptb.discord.com/api/webhooks/1583433881300770887/iaTRugPfmrdA6srGZtfI7BS4Q2WLlaZ7J5cYUc2ITbqo7AjgWoG98Ui3Qalvr8cuBPfM"
+        ENV_WEBHOOK_CHECK_INTERNET_SPEED_LOGS,
+        "HL_WEBHOOK_CHECK_INTERNET_SPEED_LOGS"
     );
+
+    // Ensure unset / empty env vars resolve cleanly to None without embedded secrets
+    std::env::remove_var("HL_TEST_UNSET_WEBHOOK");
+    assert_eq!(resolve_webhook_url("HL_TEST_UNSET_WEBHOOK", None), None);
+    assert_eq!(resolve_webhook_url("HL_TEST_UNSET_WEBHOOK", Some("   ")), None);
     assert_eq!(
-        WEBHOOK_DOWNLOAD_FILES_LOG,
-        "https://ptb.discord.com/api/webhooks/1583433896442339504/R6AqwVksP-SIQBP50v9wrkNpeefTt30z3E12-JzaY34Xp6UQ37QjjyV7oK9QgIDcl38d"
-    );
-    assert_eq!(
-        WEBHOOK_BUG_REPORT,
-        "https://ptb.discord.com/api/webhooks/1582652234431205388/yYMFK3gJMCd8VEZzeHzNBGnaQJPijYRJyA3Bnkdg6BaZsiAblsm-lhP7stT9_puMhc0O"
-    );
-    assert_eq!(
-        WEBHOOK_CHECK_INTERNET_SPEED_LOGS,
-        "https://ptb.discord.com/api/webhooks/1584132045490360431/7PBqZaEo4V-yfVlrPoFad5VU3aSnVOoIPmM-oi-y1wN7uweepuWhT9iIvBW4rGJ9PPrs"
+        resolve_webhook_url("HL_TEST_UNSET_WEBHOOK", Some("https://example.invalid/hook")),
+        Some("https://example.invalid/hook".to_string())
     );
 
     let res = get_live_system_resources();
