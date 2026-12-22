@@ -21,7 +21,7 @@
 
 ## Screenshots
 
-### Dashboard & Multi-Network Live Combiner (v1.1.4)
+### Dashboard & Multi-Network Live Combiner (v1.1.5)
 ![HL DirectExtract Dashboard](docs/screenshots/dashboard.png)
 
 ### Universal Archive Fixer (RAR5 / RAR4 / ZIP64)
